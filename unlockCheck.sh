@@ -194,8 +194,8 @@ ParseUnlockInfo() {
 
     unlock_notebooklm=""
     if [ -f /tmp/notebooklm_check_result.json ]; then
-        _n=$(jq -r '.ipv4.access_status' /tmp/notebooklm_check_result.json 2>/dev/null || echo "")
-        case "$_n" in *yes*) unlock_notebooklm="Yes" ;; *) unlock_notebooklm="No" ;; esac
+        _n=$(jq -r '.access_status.overall_status' /tmp/notebooklm_check_result.json 2>/dev/null || echo "")
+        case "$_n" in yes*) unlock_notebooklm="Yes" ;; *) unlock_notebooklm="No" ;; esac
     fi
 
     log info "解锁结果: netflix=${unlock_netflix:-空} chatgpt=${unlock_chatgpt:-空} claude=${unlock_claude:-空} gemini=${unlock_gemini:-空}"

@@ -593,7 +593,7 @@ def main():
         print(f"IPv4: {results['ipv4']['access_status']}")
         print(f"  ├─ IP: {results['ipv4']['ip']}")
         print(f"  ├─ Location: {results['ipv4']['location'].get('country', 'Unknown')}")
-        print(f"  ├─ Page Title: {results['ipv4'].get('page_title', 'N/A')[:60]}")
+        print(f"  ├─ Page Title: {(results['ipv4'].get('page_title') or 'N/A')[:60]}")
         if results['ipv4'].get('intercept_features'):
             print(f"  └─ ⚠️  Intercepts: {', '.join(results['ipv4']['intercept_features'])}")
         else:
@@ -602,7 +602,7 @@ def main():
         print(f"\nIPv6: {results['ipv6']['access_status']}")
         print(f"  ├─ IP: {results['ipv6']['ip']}")
         print(f"  ├─ Location: {results['ipv6']['location'].get('country', 'Unknown')}")
-        print(f"  ├─ Page Title: {results['ipv6'].get('page_title', 'N/A')[:60]}")
+        print(f"  ├─ Page Title: {(results['ipv6'].get('page_title') or 'N/A')[:60]}")
         if results['ipv6'].get('intercept_features'):
             print(f"  └─ ⚠️  Intercepts: {', '.join(results['ipv6']['intercept_features'])}")
         else:
