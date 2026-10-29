@@ -11,7 +11,10 @@
 #       (套 CDN 即已知 IP 被墙, IP 被墙则端口必被墙), 反之检测到大陆恢复可达时发一次解封通知
 #       (提示可换回直连, 与监控侧 "非CDN在线节点才判被墙 / CDN 只判解封" 口径对齐);
 #       vnstat 运行状态巡检 — 服务未运行/数据停更时按状态迁移发一次 Telegram 告警
-#       (2026-07-09 事故: vnstat.service 静默停摆 83 天无人知晓, 面板历史只见 "-")
+#       (2026-07-09 事故: vnstat.service 静默停摆 83 天无人知晓, 面板历史只见 "-");
+#       日志自动清理 (CleanLogs) — 每轮上报前巡检 nginx/xray/自身日志与 journald
+#       体积, 超阈值自动截断 + Telegram 提醒 (2026-10-29 事故: 未装 logrotate,
+#       nginx access.log 9 天刷 5.1G 写满 9.7G 根盘致服务异常)
 # 约束: 严禁在节点端进行流量计算、单位换算或清零操作
 # ============================================================
 
@@ -328,6 +331,80 @@ CheckVnstatHealth() {
     printf 'ok\n' > "$_vh_state_f" 2>/dev/null || true
     # down → ok 恢复留痕 (info 不推 TG, 防恢复/抖动刷屏; 管理员可调 TG_NOTIFY_LEVEL)
     [ "$_vh_prev" = "down" ] && log info "vnstat 已恢复运行, 流量统计继续采集"
+    return 0
+}
+
+# ============================================================
+# 日志自动清理 — 体积超阈值时自动截断 + Telegram 提醒 (兜底安全网)
+# 背景: 2026-10-29 事故 (185.119.19.105): 节点未安装 logrotate, nginx access.log
+#       (代理流量 referer 带 x_padding, 单行 ~2KB) 9 天刷至 5.1G, 把 9.7G 根盘
+#       写满 (100%), nginx 写日志报 No space left on device, 服务异常。
+# 功能 (每轮上报前巡检, 与 logrotate 互补 — logrotate 负责正规轮转压缩,
+#       本功能兜底防「未装/失效时日志无限增长写满盘」):
+#   * LOG_CLEAN_PATHS (默认 nginx/xray 日志 + ~/nodeLogs) 中单文件超过
+#     LOG_CLEAN_MAX_MB (默认 512, 0=关闭) → 截断清空 (保留 inode, nginx 等
+#     持有 fd 的服务无需 reopen 即继续写入; 严禁 rm — fd 未关闭空间不回收)
+#   * /var/log/journal 体积超过 LOG_CLEAN_JOURNAL_MB (默认 200, 0=关闭) →
+#     journalctl --vacuum-size 收缩 (仅持久盘部分; /run 下 tmpfs 不占磁盘)
+#   * 实际发生清理时 log warn (默认 TG_NOTIFY_LEVEL=warn 即推送 Telegram,
+#     附清理明细/释放量/处置建议); 无超限 → log debug 静默留痕不推送
+#   * 清理后从 0 重新增长, 再达阈值才会再次触发 (天然防刷屏, 无需状态文件)
+# 约束: 恒 return 0 不阻断上报; 文件不存在/无权限/非 systemd 环境均静默跳过
+# ============================================================
+CleanLogs() {
+    _lc_max_mb="${LOG_CLEAN_MAX_MB:-512}"
+    case "$_lc_max_mb" in ''|*[!0-9]*) _lc_max_mb=512 ;; esac
+    _lc_paths="${LOG_CLEAN_PATHS:-/var/log/nginx/*.log /var/log/xray/*.log}"
+    _lc_freed_kb=0
+    _lc_detail=""
+
+    # 1) 普通日志文件 — 超阈值逐个截断 (truncate 保 inode, 服务无需 reopen)
+    if [ "$_lc_max_mb" -gt 0 ]; then
+        # shellcheck disable=SC2086  # 故意分词: LOG_CLEAN_PATHS 支持多路径/glob
+        for _lc_glob in $_lc_paths ~/nodeLogs; do
+            for _lc_f in $_lc_glob; do
+                [ -f "$_lc_f" ] || continue
+                _lc_kb=$(wc -c < "$_lc_f" 2>/dev/null) || continue
+                _lc_kb=$((_lc_kb / 1024))
+                [ "$_lc_kb" -lt $((_lc_max_mb * 1024)) ] && continue
+                if : > "$_lc_f" 2>/dev/null; then
+                    _lc_freed_kb=$((_lc_freed_kb + _lc_kb))
+                    _lc_detail="${_lc_detail}  ✂ ${_lc_f} ($((_lc_kb / 1024))MB) 已清空
+"
+                fi
+            done
+        done
+    fi
+
+    # 2) journald 持久日志 — 超阈值 vacuum 收缩 (磁盘水位只算 /var/log/journal)
+    _lc_jmax_mb="${LOG_CLEAN_JOURNAL_MB:-200}"
+    case "$_lc_jmax_mb" in ''|*[!0-9]*) _lc_jmax_mb=200 ;; esac
+    if [ "$_lc_jmax_mb" -gt 0 ] && [ -d /var/log/journal ]; then
+        _lc_jkb=$(du -sk /var/log/journal 2>/dev/null | awk '{print $1}')
+        case "$_lc_jkb" in ''|*[!0-9]*) _lc_jkb=0 ;; esac
+        if [ "$_lc_jkb" -gt $((_lc_jmax_mb * 1024)) ]; then
+            _lc_jbefore_mb=$((_lc_jkb / 1024))
+            journalctl --vacuum-size="${_lc_jmax_mb}M" >/dev/null 2>&1 || true
+            _lc_jkb2=$(du -sk /var/log/journal 2>/dev/null | awk '{print $1}')
+            case "$_lc_jkb2" in ''|*[!0-9]*) _lc_jkb2=0 ;; esac
+            [ "$_lc_jkb2" -gt "$_lc_jkb" ] && _lc_jkb2=$_lc_jkb   # 防回读异常致负值
+            if [ "$_lc_jkb" -gt "$_lc_jkb2" ]; then
+                _lc_freed_kb=$((_lc_freed_kb + _lc_jkb - _lc_jkb2))
+                _lc_detail="${_lc_detail}  ✂ journald (${_lc_jbefore_mb}MB → $((_lc_jkb2 / 1024))MB) vacuum 收缩
+"
+            fi
+        fi
+    fi
+
+    # 3) 有实际清理 → log warn (默认阈值即推送 Telegram); 否则 debug 静默留痕
+    if [ -n "$_lc_detail" ]; then
+        log warn "日志自动清理 — 单文件超 ${_lc_max_mb}MB / journald 超 ${_lc_jmax_mb}MB 阈值, 已兜底截断:
+${_lc_detail}释放约 $((_lc_freed_kb / 1024))MB
+处置建议: 安装 logrotate 实现正规轮转 (apt-get install -y logrotate);
+          高流量代理站点建议关闭或精简 access_log (去 referer 字段可缩 90%+)"
+    else
+        log debug "日志清理巡检: 无超限日志 (阈值 单文件${_lc_max_mb}MB / journald${_lc_jmax_mb}MB)"
+    fi
     return 0
 }
 
@@ -1627,6 +1704,7 @@ RunPatches() {
 # ============================================================
 Main() {
     LoadEnv
+    CleanLogs   # 日志超阈值兜底清理 + TG 提醒 (防 logrotate 缺失致日志写满盘, 2026-10-29 事故)
     CheckVnstatHealth   # vnstat 停摆巡检: 状态迁移告警一次, 不阻断后续上报
     CollectRawTraffic
     CollectVnstatTraffic
