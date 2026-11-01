@@ -2557,7 +2557,7 @@ Step2_6_PreSyncUnlock() {
     _all_cached=true
     # 注: 缓存只判非空、不做时效判定 — owner 裁定 (f-b0e23df0 won't fix):
     # 节点 IP 的解锁结果一般不会变化, 重装沿用既有缓存属可接受行为,
-    # 无需 24h 过期/每日巡检; 需强制刷新走 sh ~/manage.sh unlock (清缓存重探)
+    # 无需 24h 过期/每日巡检; 需强制刷新走 python3 ~/manage.py unlock (清缓存重探)
     for _f in /tmp/media_unlock_clean.txt /tmp/media_check_clean.txt \
               /tmp/check_google_scholar_unlock.json /tmp/notebooklm_check_result.json; do
         if [ -s "$_f" ]; then
@@ -2608,7 +2608,7 @@ Step2_6_PreSyncUnlock() {
 # Step 4.5: 下载并后台启动 unlockCheck.sh
 # (缓存命中的重装已由 Step 2.6 同步补报, 此处跳过 — config.json 仅拉取一次)
 # 容错: unlockCheck 属非关键收尾组件, 下载/校验失败仅告警放行不中断安装
-#       (f-7745b04d, 与 Step2.6/Step4.6 同口径); 解锁闭环可事后 sh ~/manage.sh unlock 补做
+#       (f-7745b04d, 与 Step2.6/Step4.6 同口径); 解锁闭环可事后 python3 ~/manage.py unlock 补做
 # ============================================================
 Step4_5_LaunchUnlockCheck() {
     # Step 2.6 已同步补报 (缓存命中) → 无需异步闭环, 跳过二次拉取+重启
@@ -2626,7 +2626,7 @@ Step4_5_LaunchUnlockCheck() {
     # return 1 在 set -e 下会把整套安装在最后一步误判为失败 (假告警,
     # Step4.6/安装摘要全部跳过), 404 类确定性失败重试也救不了
     FetchValidated script /tmp/unlockCheck.sh "${NODEHUB_URL}/unlockCheck.sh" \
-        || { log warn "unlockCheck.sh 下载或校验失败 (非空+#! 开头, 已尝试强制重下), 跳过解锁检测 (安装不受影响, 可事后 sh ~/manage.sh unlock 补做)"; return 0; }
+        || { log warn "unlockCheck.sh 下载或校验失败 (非空+#! 开头, 已尝试强制重下), 跳过解锁检测 (安装不受影响, 可事后 python3 ~/manage.py unlock 补做)"; return 0; }
     chmod +x /tmp/unlockCheck.sh
     log info "unlockCheck.sh 已下载到 /tmp/"
 
@@ -2652,36 +2652,26 @@ Step4_5_LaunchUnlockCheck() {
 }
 
 # ============================================================
-# Step 4.6: 部署 manage.sh 到 ~/ (节点运维菜单)
-# 职责: 重新测试流媒体解锁 / 节点故障自检 / 手动重启服务 / 同步 SSL 等
-# 镜像 nodeAgent.sh 的下载完整性校验 (非空 + #! 开头), 失败时强制重下
+# Step 4.6: 部署 manage.py + manage.sh 兼容入口到 ~/ (节点运维菜单)
+# manage.py: 菜单主体 (python3 标准库实现, 由 manage.sh 改造而来);
+#            职责: 重新测试流媒体解锁 / 节点故障自检 / 重启服务 / 同步 SSL 等
+# manage.sh: 薄包装兼容入口 — 历史用法 `sh ~/manage.sh <子命令>` 继续可用,
+#            定位 manage.py 后 exec python3 转发 (退出码/TTY 透传)
+# 下载统一走 FetchValidated script (非空 + #! 开头校验 + 脏文件自愈)
 # 容错: 运维脚本非节点运行必需, 下载失败仅告警不中断安装
 # ============================================================
 Step4_6_DeployManageScript() {
-    log info "Step 4.6: 部署 manage.sh 到 ~/"
+    log info "Step 4.6: 部署 manage.py + manage.sh 到 ~/"
 
-    _manage_file=~/manage.sh
+    FetchValidated script ~/manage.py "${NODEHUB_URL}/manage.py" \
+        || { log warn "manage.py 部署失败 (节点可正常运行, 稍后可手动重试)"; return 0; }
+    chmod +x ~/manage.py
 
-    # 首次下载: wget -N 仅在远程更新时拉取
-    wget -N --timeout=60 --tries=3 -P ~ "${NODEHUB_URL}/manage.sh" \
-        || { log warn "manage.sh 下载失败: ${NODEHUB_URL}/manage.sh (节点可正常运行, 稍后可手动重试)"; return 0; }
-    chmod +x "$_manage_file"
+    FetchValidated script ~/manage.sh "${NODEHUB_URL}/manage.sh" \
+        || { log warn "manage.sh 兼容入口部署失败 (可直接用 python3 ~/manage.py, 不影响功能)"; return 0; }
+    chmod +x ~/manage.sh
 
-    # 完整性校验: 非空 且 以 #! 开头 (防脏文件/HTML 错误页)
-    # 校验失败 → 强制删除后重新下载一次
-    if [ ! -s "$_manage_file" ] || [ "$(head -c 2 "$_manage_file" 2>/dev/null)" != "#!" ]; then
-        log warn "manage.sh 校验失败 (空文件或非 #! 开头), 强制删除后重新下载"
-        rm -f "$_manage_file"
-        wget --timeout=60 --tries=3 -O "$_manage_file" "${NODEHUB_URL}/manage.sh" \
-            || { log warn "manage.sh 强制重新下载失败, 跳过 (节点可正常运行)"; return 0; }
-        chmod +x "$_manage_file"
-        if [ ! -s "$_manage_file" ] || [ "$(head -c 2 "$_manage_file" 2>/dev/null)" != "#!" ]; then
-            log warn "manage.sh 校验仍失败, 跳过部署 (节点可正常运行)"
-            return 0
-        fi
-    fi
-
-    log info "manage.sh 已部署到 ~/ ($(wc -c < "$_manage_file") bytes) — 用法: sh ~/manage.sh"
+    log info "manage.py 已部署到 ~/ ($(wc -c < ~/manage.py) bytes) — 用法: python3 ~/manage.py (兼容入口: sh ~/manage.sh)"
 }
 
 

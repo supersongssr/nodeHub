@@ -11,7 +11,7 @@
 #
 # 数据持久化: ~/nodeMonitor.json (JSON, 原子写入)
 #   {"net_card":"eth0","last_total":N,"last_time":N,"max_mbps":N,"mbps":N,"ts":"YYYY-MM-DD HH:MM:SS"}
-# nodeAgent.sh / manage.sh 通过此文件读取流量统计, 不再依赖 ~/node.env 的 monitor_* 字段
+# nodeAgent.sh / manage.py 通过此文件读取流量统计, 不再依赖 ~/node.env 的 monitor_* 字段
 # ============================================================
 
 [ -f ~/.env ] && . ~/.env
