@@ -164,8 +164,28 @@ Action_UnlockCheck() {
             info "等待中 (PID=${_pid}) ..."
             # set +e 等价: wait 在进程已结束时返回非零不致退出
             wait "$_pid" 2>/dev/null || true
-            section "检测结果 (尾部)"
-            tail -n 25 /tmp/unlockCheck.out 2>/dev/null || warn "无输出文件"
+
+            # why: unlockCheck.sh 的 stdout/stderr 只有 log 行 (上报/配置刷新/
+            #   完成提示), 真正的解锁测试结果由 RunUnlockCheck 重定向落盘到
+            #   /tmp/media_unlock_clean.txt (check.unlock.media) 与
+            #   /tmp/media_check_clean.txt (yeahwu/check), tail 日志只能看到
+            #   "脚本运行结束的内容" — 必须展示结果文件本身
+            section "流媒体检测结果 (check.unlock.media)"
+            if [ -s /tmp/media_unlock_clean.txt ]; then
+                cat /tmp/media_unlock_clean.txt
+            else
+                warn "无结果 (/tmp/media_unlock_clean.txt 不存在或为空, 检测可能失败)"
+            fi
+
+            section "流媒体检测结果 (TikTok/BiliBili/iQIYI)"
+            if [ -s /tmp/media_check_clean.txt ]; then
+                cat /tmp/media_check_clean.txt
+            else
+                warn "无结果 (/tmp/media_check_clean.txt 不存在或为空, 检测可能失败)"
+            fi
+
+            section "运行日志 (尾部, 含解析汇总/上报结果)"
+            tail -n 20 /tmp/unlockCheck.out 2>/dev/null || warn "无输出文件"
             ;;
     esac
 }
