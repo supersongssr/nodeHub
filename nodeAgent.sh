@@ -15,6 +15,11 @@
 #       日志自动清理 (CleanLogs) — 每轮上报前巡检 nginx/xray/自身日志与 journald
 #       体积, 超阈值自动截断 + Telegram 提醒 (2026-10-29 事故: 未装 logrotate,
 #       nginx access.log 9 天刷 5.1G 写满 9.7G 根盘致服务异常)
+#       磁盘水位巡检 (CheckDiskUsage) — 根分区使用率超阈值 (DISK_CLEAN_USAGE_PCT,
+#       默认 85%) 时对 /var/log 全目录大文件 (> DISK_CLEAN_LOG_MAX_MB, 默认 100MB)
+#       紧急截断 + journald/apt 缓存收缩 + Telegram 告警 (2026-10-29 事故:
+#       198.12.124.74 ss-server fd 泄漏错误死循环, syslog/daemon.log 各 11G
+#       写满 30G 根盘; CleanLogs 白名单未覆盖 rsyslog 家族, 本巡检按水位兜底)
 # 约束: 严禁在节点端进行流量计算、单位换算或清零操作
 # ============================================================
 
@@ -209,7 +214,7 @@ LoadEnv() {
     #   本脚本经 NODEHUB_URL 下载自更新/tcpingCheck.py/监控 CA 等资源, curl/wget
     #   对无 scheme 的 URL 一律按 http:// 处理 — CA 信任锚走明文被链路替换后,
     #   推送 TLS 验证形同虚设, MONITOR_KEY (全权) 可被截获.
-    #   无 scheme → 自动补全 https:// (与 manage.sh / unlockCheck.sh / proxyInstall.sh
+    #   无 scheme → 自动补全 https:// (与 manage.py / unlockCheck.sh / proxyInstall.sh
     #   同口径); 显式 http:// → 尊重运维选择仅告警. 非 https 一律 log warn (→ TG),
     #   标记文件去重 (修复后自动解除, 再次失配可重新告警; 防每小时刷屏)
     _hub_marker=~/nodeAgent.huburl-warned
@@ -404,6 +409,127 @@ ${_lc_detail}释放约 $((_lc_freed_kb / 1024))MB
           高流量代理站点建议关闭或精简 access_log (去 referer 字段可缩 90%+)"
     else
         log debug "日志清理巡检: 无超限日志 (阈值 单文件${_lc_max_mb}MB / journald${_lc_jmax_mb}MB)"
+    fi
+    return 0
+}
+
+# ============================================================
+# 磁盘水位巡检 + 紧急日志清理 — 根分区超阈值时自动清 /var/log 大文件 + TG 告警
+# 背景: 2026-10-29 事故 (198.12.124.74): ss-server (shadowsocks-libev) 连跑 3 个
+#       月 fd 泄漏 (21204/32768), 耗尽后陷入 "accept: Too many open files" 错误
+#       死循环, 每秒刷上千条错误 → rsyslog 的 syslog / daemon.log 各 11G, 30G
+#       根盘 100% 写满。CleanLogs 按【单文件体积】盯 nginx/xray/journald 白名单,
+#       未覆盖 rsyslog 家族 (syslog/daemon.log/auth.log/btmp 等) — 本函数按
+#       【根分区水位百分比】兜底: 不管谁把盘写满, 水位达阈值即对 /var/log 全目录
+#       大文件统一紧急截断, 与 CleanLogs 两层互补 (慢增长白名单型 vs 暴涨全目录型)。
+# 功能 (根分区使用率 >= DISK_CLEAN_USAGE_PCT, 默认 85, 0=关闭):
+#   1) /var/log 下单文件 > DISK_CLEAN_LOG_MAX_MB (默认 100MB, 0=关闭) → truncate
+#      清空 (保 inode, rsyslog/nginx 等持有 fd 的服务无需重启继续写; 严禁 rm —
+#      fd 未关闭空间不回收); 排除 *.journal* (journald 二进制格式, truncate 损坏
+#      日志结构, 交给 journalctl --vacuum-size 收缩) 与 lastlog (稀疏文件, 逻辑
+#      体积大但实占磁盘小, 截断无收益反丢登录记录)
+#   2) journald 持久日志紧急收缩至 50M (vacuum, 比 CleanLogs 的 200M 巡检更激进)
+#   3) apt 下载缓存清理 (apt-get clean — 只清 .deb 归档缓存, 不碰安装状态)
+# 告警语义 (对齐 CheckVnstatHealth: 仅状态迁移/实际清理时发, 不刷屏):
+#   * 实际发生清理 → log warn (默认阈值 warn 即推送 TG, 附明细/释放量/前后水位)
+#   * 首次发现高水位但无可清理项 → warn 提示人工 du 排查 (空间被非日志数据占用)
+#   * 持续高水位且无可清理 → 静默去重 (状态文件 ~/nodeAgent.disk.state 记忆,
+#     逐小时不重复告警); 水位回落 → log info 留痕 (不推 TG, 防抖动刷屏)
+# 约束: 恒 return 0 不阻断上报; df/find/journalctl/apt 缺失或无权限均静默跳过
+# ============================================================
+CheckDiskUsage() {
+    _dc_pct="${DISK_CLEAN_USAGE_PCT:-85}"
+    case "$_dc_pct" in ''|*[!0-9]*) _dc_pct=85 ;; esac
+    [ "$_dc_pct" -eq 0 ] && return 0   # 显式关闭
+
+    # 1) 根分区水位 (df -P POSIX 输出, 取整数百分比; 解析失败静默跳过)
+    _dc_usage=$(df -Pk / 2>/dev/null | awk 'NR==2 {gsub(/%/, "", $5); print $5}')
+    case "$_dc_usage" in ''|*[!0-9]*) log debug "磁盘水位巡检: df 解析失败, 跳过"; return 0 ;; esac
+
+    _dc_state_f=~/nodeAgent.disk.state
+    _dc_prev=$(cat "$_dc_state_f" 2>/dev/null || true)
+
+    # 2) 水位正常 → 留痕; 上次为 high 时记恢复 (info 不推 TG, 防抖动刷屏)
+    if [ "$_dc_usage" -lt "$_dc_pct" ]; then
+        printf 'ok\n' > "$_dc_state_f" 2>/dev/null || true
+        [ "$_dc_prev" = "high" ] && log info "磁盘水位已回落: ${_dc_usage}% (阈值 ${_dc_pct}%)"
+        log debug "磁盘水位巡检: ${_dc_usage}% < ${_dc_pct}%, 正常"
+        return 0
+    fi
+
+    # ── 水位超阈值 → 紧急清理 ──
+    _dc_max_mb="${DISK_CLEAN_LOG_MAX_MB:-100}"
+    case "$_dc_max_mb" in ''|*[!0-9]*) _dc_max_mb=100 ;; esac
+    _dc_freed_kb=0
+    _dc_detail=""
+
+    # 3) /var/log 单文件超阈值 → truncate 清空 (保 inode; 排除 journald 二进制/lastlog)
+    if [ "$_dc_max_mb" -gt 0 ] && [ -d /var/log ]; then
+        # shellcheck disable=SC2207  # /var/log 为 Debian 标准布局, 文件名不含空白
+        _dc_files=$(find /var/log -xdev -type f -size "+${_dc_max_mb}M" \
+            ! -name '*.journal*' ! -name lastlog 2>/dev/null || true)
+        for _dc_f in $_dc_files; do
+            _dc_kb=$(wc -c < "$_dc_f" 2>/dev/null) || continue
+            case "$_dc_kb" in ''|*[!0-9]*) continue ;; esac
+            _dc_kb=$((_dc_kb / 1024))
+            if : > "$_dc_f" 2>/dev/null; then
+                _dc_freed_kb=$((_dc_freed_kb + _dc_kb))
+                _dc_detail="${_dc_detail}  ✂ ${_dc_f} ($((_dc_kb / 1024))MB) 已清空
+"
+            fi
+        done
+    fi
+
+    # 4) journald 持久日志 → 紧急收缩至 50M (vacuum; 二进制格式不能 truncate)
+    if [ -d /var/log/journal ]; then
+        _dc_jkb=$(du -sk /var/log/journal 2>/dev/null | awk '{print $1}')
+        case "$_dc_jkb" in ''|*[!0-9]*) _dc_jkb=0 ;; esac
+        if [ "$_dc_jkb" -gt 51200 ]; then
+            journalctl --vacuum-size=50M >/dev/null 2>&1 || true
+            _dc_jkb2=$(du -sk /var/log/journal 2>/dev/null | awk '{print $1}')
+            case "$_dc_jkb2" in ''|*[!0-9]*) _dc_jkb2=0 ;; esac
+            [ "$_dc_jkb2" -gt "$_dc_jkb" ] && _dc_jkb2=$_dc_jkb   # 防回读异常致负值
+            if [ "$_dc_jkb" -gt "$_dc_jkb2" ]; then
+                _dc_freed_kb=$((_dc_freed_kb + _dc_jkb - _dc_jkb2))
+                _dc_detail="${_dc_detail}  ✂ journald ($((_dc_jkb / 1024))MB → $((_dc_jkb2 / 1024))MB) vacuum 收缩
+"
+            fi
+        fi
+    fi
+
+    # 5) apt 下载缓存 (>50M 才值得清; 只清 .deb 归档, 不碰安装状态)
+    if command -v apt-get >/dev/null 2>&1 && [ -d /var/cache/apt ]; then
+        _dc_akb=$(du -sk /var/cache/apt 2>/dev/null | awk '{print $1}')
+        case "$_dc_akb" in ''|*[!0-9]*) _dc_akb=0 ;; esac
+        if [ "$_dc_akb" -gt 51200 ]; then
+            apt-get clean >/dev/null 2>&1 || true
+            _dc_akb2=$(du -sk /var/cache/apt 2>/dev/null | awk '{print $1}')
+            case "$_dc_akb2" in ''|*[!0-9]*) _dc_akb2=0 ;; esac
+            [ "$_dc_akb2" -gt "$_dc_akb" ] && _dc_akb2=$_dc_akb
+            if [ "$_dc_akb" -gt "$_dc_akb2" ]; then
+                _dc_freed_kb=$((_dc_freed_kb + _dc_akb - _dc_akb2))
+                _dc_detail="${_dc_detail}  ✂ apt 缓存 ($((_dc_akb / 1024))MB → $((_dc_akb2 / 1024))MB)
+"
+            fi
+        fi
+    fi
+
+    # 6) 复测水位 + 告警 (状态迁移去重, 与 CheckVnstatHealth 同口径)
+    printf 'high\n' > "$_dc_state_f" 2>/dev/null || true
+    _dc_after=$(df -Pk / 2>/dev/null | awk 'NR==2 {gsub(/%/, "", $5); print $5}')
+    case "$_dc_after" in ''|*[!0-9]*) _dc_after="?" ;; esac
+
+    if [ -n "$_dc_detail" ]; then
+        log warn "磁盘水位 ${_dc_usage}% ≥ ${_dc_pct}% 阈值, 已紧急清理:
+${_dc_detail}释放约 $((_dc_freed_kb / 1024))MB, 清理后水位 ${_dc_after}%
+处置建议: 排查刷日志进程 (tail -f /var/log/syslog 观察来源 — 常见服务错误死循环,
+          如 2026-10-29 事故 ss-server fd 泄漏刷 syslog/daemon.log 各 11G);
+          安装 logrotate 正规轮转; 若清理后仍高水位, 人工排查非日志大文件:
+          du -x / 2>/dev/null | sort -rn | head -20"
+    elif [ "$_dc_prev" != "high" ]; then
+        log warn "磁盘水位 ${_dc_usage}% ≥ ${_dc_pct}% 阈值, 但 /var/log 无超 ${_dc_max_mb}MB 可清理项 — 空间被非日志数据占用, 请人工排查: du -x / 2>/dev/null | sort -rn | head -20"
+    else
+        log debug "磁盘持续高水位 ${_dc_usage}% (无可清理项, 已告警过, 静默)"
     fi
     return 0
 }
@@ -1704,6 +1830,7 @@ RunPatches() {
 # ============================================================
 Main() {
     LoadEnv
+    CheckDiskUsage   # 磁盘水位巡检: 根分区超阈值紧急清 /var/log 大文件 + TG 告警 (2026-10-29 ss-server 死循环刷 syslog 事故)
     CleanLogs   # 日志超阈值兜底清理 + TG 提醒 (防 logrotate 缺失致日志写满盘, 2026-10-29 事故)
     CheckVnstatHealth   # vnstat 停摆巡检: 状态迁移告警一次, 不阻断后续上报
     CollectRawTraffic
