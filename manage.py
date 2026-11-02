@@ -415,16 +415,18 @@ def action_unlock_check(args):
 
     # why: unlockCheck.sh 的 stdout/stderr 只有 log 行 (上报/配置刷新/
     #   完成提示), 真正的解锁测试结果由 RunUnlockCheck 重定向落盘到
-    #   /tmp/media_unlock_clean.txt (check.unlock.media) 与
-    #   /tmp/media_check_clean.txt (yeahwu/check), tail 日志只能看到
-    #   "脚本运行结束的内容" — 必须展示结果文件本身
+    #   /tmp/media_unlock.txt (check.unlock.media) 与 /tmp/media_check.txt
+    #   (yeahwu/check) — 展示原始输出 (含 ANSI 颜色, 与官方检测脚本观感
+    #   一致); tail 日志只能看到"脚本运行结束的内容"
+    # 注: _clean.txt 仅是解析用去色副本; 管道/重定向 (非 tty) 下展示时
+    #   自动去色, 避免色码噪音落盘
     section("流媒体检测结果 (check.unlock.media)")
-    _dump_if_nonempty("/tmp/media_unlock_clean.txt",
-                      "无结果 (/tmp/media_unlock_clean.txt 不存在或为空, 检测可能失败)")
+    _dump_if_nonempty("/tmp/media_unlock.txt",
+                      "无结果 (/tmp/media_unlock.txt 不存在或为空, 检测可能失败)")
 
     section("流媒体检测结果 (TikTok/BiliBili/iQIYI)")
-    _dump_if_nonempty("/tmp/media_check_clean.txt",
-                      "无结果 (/tmp/media_check_clean.txt 不存在或为空, 检测可能失败)")
+    _dump_if_nonempty("/tmp/media_check.txt",
+                      "无结果 (/tmp/media_check.txt 不存在或为空, 检测可能失败)")
 
     section("运行日志 (尾部, 含解析汇总/上报结果)")
     lines = tail_lines("/tmp/unlockCheck.out", 20)
@@ -436,10 +438,16 @@ def action_unlock_check(args):
     return 0
 
 
+ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
 def _dump_if_nonempty(path, empty_warn):
-    """[ -s ] 校验后原样输出文件内容 (对齐 cat), 否则告警"""
+    """[ -s ] 校验后原样输出文件内容 (对齐 cat), 否则告警;
+    非 tty (管道/重定向) 时去除 ANSI 色码, 避免色码噪音落盘"""
     text = read_text(path) if os.path.isfile(path) and os.path.getsize(path) > 0 else None
     if text:
+        if not sys.stdout.isatty():
+            text = ANSI_SGR_RE.sub("", text)
         sys.stdout.write(text)
         sys.stdout.flush()
     else:
