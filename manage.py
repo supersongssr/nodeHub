@@ -13,7 +13,7 @@
 #   非交互模式: python3 manage.py <子命令> [参数]
 #
 # 子命令:
-#   unlock            重新测试流媒体解锁 (清缓存后重跑 unlockCheck.sh)
+#   unlock            重测流媒体解锁→上报面板→刷新 Xray 配置 (自动闭环)
 #   check             节点故障自检 (服务/端口/配置/证书/磁盘/网络)
 #   status            查看节点状态摘要
 #   restart <svc>     重启服务 (xray|nginx|stat|cron|all)
@@ -32,16 +32,18 @@ import contextlib
 import datetime
 import json
 import os
+import queue
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
 
-RUN_VERSION = "v1.0.0-" + time.strftime("%Y%m%d")
+RUN_VERSION = "v1.1.0-" + time.strftime("%Y%m%d")
 
 HOME = os.path.expanduser("~")
 
@@ -350,76 +352,164 @@ def load_env():
 
 
 # ============================================================
-# 子命令 1: 重新测试流媒体解锁
-# 清除 /tmp 下的检测缓存 → 重跑 unlockCheck.sh (强制刷新结果)
+# 子命令 1: 流媒体解锁重测 → 上报面板 → 刷新 Xray 配置 (全自动闭环)
+#
+# 编排而不重造: 上报 (SubmitUnlockCheck) 与 配置刷新+重启+回滚
+#   (RefreshXrayConfig) 的全部容错逻辑都在 unlockCheck.sh 内, 本层
+#   只负责: 清缓存强制重探 → 前台运行并实时回显 → 里程碑核验汇总。
+# 方案: plans/unlock/manage-unlock-retest.md
 # ============================================================
-def action_unlock_check(args):
-    title("🔓 流媒体解锁检测")
+ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 
-    # 定位 unlockCheck.sh: 优先 ~/unlockCheck.sh, 回退 /tmp/unlockCheck.sh, 再回退下载
-    script = ""
+# 检测结果缓存 (与 unlockCheck.sh RunUnlockCheck 的缓存文件一一对应)
+UNLOCK_CACHE_FILES = (
+    "/tmp/media_unlock.txt", "/tmp/media_unlock_clean.txt",
+    "/tmp/media_check.txt", "/tmp/media_check_clean.txt",
+    "/tmp/check_google_scholar_unlock.json",
+    "/tmp/notebooklm_check_result.json",
+)
+
+
+def _locate_unlock_script():
+    """定位 unlockCheck.sh: 优先 ~/unlockCheck.sh, 回退 /tmp/unlockCheck.sh,
+    再回退从 NODEHUB_URL 下载; 失败返回空串"""
     for cand in (os.path.join(HOME, "unlockCheck.sh"), "/tmp/unlockCheck.sh"):
         if os.path.isfile(cand) and os.path.getsize(cand) > 0:
             with open(cand, "rb") as f:
                 if f.read(2) == b"#!":
-                    script = cand
-                    break
+                    return cand
+    if not CFG.nodehub_url:
+        fail("未找到 unlockCheck.sh 且 NODEHUB_URL 为空, 无法下载")
+        return ""
+    warn(f"本地未找到 unlockCheck.sh, 从 {CFG.nodehub_url} 下载...")
+    try:
+        data = http_get(f"{CFG.nodehub_url}/unlockCheck.sh", timeout=30, tries=3)
+        with open("/tmp/unlockCheck.sh", "wb") as f:
+            f.write(data)
+        os.chmod("/tmp/unlockCheck.sh", 0o755)
+        return "/tmp/unlockCheck.sh"
+    except Exception:
+        fail("下载 unlockCheck.sh 失败")
+        return ""
 
-    if not script:
-        if not CFG.nodehub_url:
-            fail("未找到 unlockCheck.sh 且 NODEHUB_URL 为空, 无法下载")
-            return 1
-        warn(f"本地未找到 unlockCheck.sh, 从 {CFG.nodehub_url} 下载...")
-        try:
-            data = http_get(f"{CFG.nodehub_url}/unlockCheck.sh", timeout=30, tries=3)
-            with open("/tmp/unlockCheck.sh", "wb") as f:
-                f.write(data)
-            os.chmod("/tmp/unlockCheck.sh", 0o755)
-            script = "/tmp/unlockCheck.sh"
-        except Exception:
-            fail("下载 unlockCheck.sh 失败")
-            return 1
 
-    # 清除检测缓存, 强制重新探测 (与 unlockCheck.sh RunUnlockCheck 的缓存文件一一对应)
-    section("清除检测缓存")
-    for f in (
-        "/tmp/media_unlock.txt", "/tmp/media_unlock_clean.txt",
-        "/tmp/media_check.txt", "/tmp/media_check_clean.txt",
-        "/tmp/check_google_scholar_unlock.json",
-        "/tmp/notebooklm_check_result.json",
-    ):
+def _clear_result_cache():
+    """清除检测缓存, 强制重新探测"""
+    section("清除检测缓存 (强制重新探测)")
+    for f in UNLOCK_CACHE_FILES:
         if os.path.isfile(f):
             os.remove(f)
             ok(f"已删除 {os.path.basename(f)}")
 
-    section("执行 unlockCheck.sh (后台, 输出 → /tmp/unlockCheck.out)")
-    info(f"脚本: {script}")
-    info("提示: 流媒体检测耗时 1-3 分钟, 请耐心等待")
+
+def _new_milestones():
+    """闭环里程碑状态 (逐行匹配 unlockCheck.sh 的 log 输出)"""
+    return {
+        "already_running": False,     # 防重入锁命中 (安装器并发/上轮未完)
+        "detect_done": False,         # RunUnlockCheck 完成
+        "report": "",                 # SubmitUnlockCheck 面板响应 (最后一次)
+        "config_unchanged": False,    # 配置无变化, 幂等跳过重启
+        "config_changed": False,      # 检测到配置变化
+        "config_written": False,      # 新配置已双写落盘
+        "xray_restarted": False,      # restart 后健康验证通过
+        "xray_no_service": False,     # xray.service 未安装 (仅更新配置文件)
+        "xray_not_installed": False,  # xray 未安装, 整体跳过刷新
+        "done": False,                # ===== unlockCheck.sh 完成 =====
+    }
+
+
+def _collect_milestone(line, m, errors):
+    """单行输出 → 里程碑/错误收集"""
+    if " [error] " in line:
+        errors.append(ANSI_SGR_RE.sub("", line).strip())
+    if "已有 unlockCheck 进程运行中" in line:
+        m["already_running"] = True
+    elif "检测脚本执行完成" in line:
+        m["detect_done"] = True
+    elif "上报结果: " in line:
+        m["report"] = line.split("上报结果: ", 1)[1].strip()
+    elif "Xray 配置无变化" in line:
+        m["config_unchanged"] = True
+    elif "检测到 Xray 配置变化" in line:
+        m["config_changed"] = True
+    elif "新配置已落盘" in line:
+        m["config_written"] = True
+    elif "xray 已重启并加载含解锁路由的新配置" in line:
+        m["xray_restarted"] = True
+    elif "xray.service 未安装, 仅更新配置文件" in line:
+        m["xray_no_service"] = True
+    elif "xray 未安装" in line:
+        m["xray_not_installed"] = True
+    elif "===== unlockCheck.sh 完成 =====" in line:
+        m["done"] = True
+
+
+def _run_unlock_script(script, timeout=600):
+    """前台运行 unlockCheck.sh: 输出实时回显 + 落盘 /tmp/unlockCheck.out,
+    逐行收集闭环里程碑; 整体超时 kill (MANAGE_UNLOCK_TIMEOUT 可调)。
+    返回 (proc_rc, milestones, errors, timed_out)
+
+    前台不脱离信号组: Ctrl+C 同时中断本层与检测脚本 (缓存已清, 重跑即续);
+    回显在非 tty (管道/重定向) 下自动去色; 独立 reader 线程 + 队列转发,
+    既逐行实时可见, 又支持超时看门狗与静默进度提示
+    """
+    m = _new_milestones()
+    errors = []
+    is_tty = sys.stdout.isatty()
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    quiet_ticks = 0
 
     out = open("/tmp/unlockCheck.out", "w", encoding="utf-8", errors="replace")
+    proc = subprocess.Popen(["sh", script], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace", bufsize=1)
+
+    q = queue.Queue()
+
+    def _reader():
+        try:
+            for line in proc.stdout:
+                q.put(line)
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
     try:
-        # start_new_session ≈ nohup: 脱离当前终端的信号组, 后台独立运行
-        proc = subprocess.Popen(["sh", script], stdout=out,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                proc.kill()
+                break
+            try:
+                line = q.get(timeout=min(30.0, remaining))
+            except queue.Empty:
+                quiet_ticks += 1
+                if quiet_ticks % 2 == 0:  # 每 ~60s 静默提示一次
+                    info(f"检测进行中 (流媒体探测通常 1-3 分钟, 剩余等待上限 {int(remaining)}s)")
+                continue
+            if line is None:
+                break
+            quiet_ticks = 0
+            out.write(line)
+            sys.stdout.write(line if is_tty else ANSI_SGR_RE.sub("", line))
+            sys.stdout.flush()
+            _collect_milestone(line, m, errors)
     finally:
         out.close()
-    ok(f"已启动 (PID={proc.pid})")
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    return proc.returncode, m, errors, timed_out
 
-    ans = ask(f"\n{C_CYAN}是否等待检测完成并查看结果? [Y/n] {C_RESET}")
-    if ans in ("n", "N"):
-        info("检测后台运行中, 稍后查看: tail -f /tmp/unlockCheck.out")
-        return 0
 
-    info(f"等待中 (PID={proc.pid}) ...")
-    proc.wait()  # 忽略退出码, 对齐 shell `wait ... || true`
-
-    # why: unlockCheck.sh 的 stdout/stderr 只有 log 行 (上报/配置刷新/
-    #   完成提示), 真正的解锁测试结果由 RunUnlockCheck 重定向落盘到
-    #   /tmp/media_unlock.txt (check.unlock.media) 与 /tmp/media_check.txt
-    #   (yeahwu/check) — 展示原始输出 (含 ANSI 颜色, 与官方检测脚本观感
-    #   一致); tail 日志只能看到"脚本运行结束的内容"
-    # 注: _clean.txt 仅是解析用去色副本; 管道/重定向 (非 tty) 下展示时
-    #   自动去色, 避免色码噪音落盘
+def _show_raw_results():
+    """展示检测原始输出 — 真正的解锁测试结果由 RunUnlockCheck 重定向落盘
+    (/tmp/unlockCheck.out 只有 log 行); 非 tty 展示时自动去色, 避免色码
+    噪音落盘 (_clean.txt 仅是解析用去色副本, 无需展示)"""
     section("流媒体检测结果 (check.unlock.media)")
     _dump_if_nonempty("/tmp/media_unlock.txt",
                       "无结果 (/tmp/media_unlock.txt 不存在或为空, 检测可能失败)")
@@ -428,17 +518,108 @@ def action_unlock_check(args):
     _dump_if_nonempty("/tmp/media_check.txt",
                       "无结果 (/tmp/media_check.txt 不存在或为空, 检测可能失败)")
 
-    section("运行日志 (尾部, 含解析汇总/上报结果)")
-    lines = tail_lines("/tmp/unlockCheck.out", 20)
-    if lines is None:
-        warn("无输出文件")
+
+def _summarize_unlock(proc_rc, m, errors, timed_out):
+    """四项核验 (检测/上报/配置/xray) + 汇总, 返回子命令退出码 (0/1)"""
+    section("闭环汇总 (检测 → 上报 → 配置 → xray)")
+    fails = []
+
+    if m["already_running"]:
+        fail("已有 unlockCheck 实例运行中 (安装器并发或上轮未结束), 本次未重测 — 稍后重试")
+        return 1
+
+    # ① 检测
+    if m["detect_done"]:
+        ok("检测: 4 组检测脚本执行完成")
     else:
-        for line in lines:
-            msg(line)
+        fails.append("检测")
+        fail('检测: 未完成 (未见 "检测脚本执行完成") — 查看 /tmp/unlockCheck.out')
+
+    # ② 上报
+    if m["report"]:
+        # 容忍面板 JSON 空格差异 (SPanel/NPanel 现行均 {"status":"success",...})
+        if '"status":"success"' in m["report"].replace(" ", ""):
+            ok(f"上报: 面板响应 {m['report']}")
+        else:
+            fails.append("上报")
+            fail(f"上报: 面板未返回 success — {m['report']}")
+    else:
+        fails.append("上报")
+        fail("上报: 未见上报日志 (未执行到 SubmitUnlockCheck)")
+
+    # ③ 配置
+    if m["config_unchanged"]:
+        ok("配置: 已拉取, 与当前一致 (幂等, 无需重启)")
+    elif m["config_changed"] and m["config_written"]:
+        ok("配置: 检测到变化, 新 config.json 已落盘 (~/config.json + /usr/local/etc/xray/config.json)")
+    elif m["xray_not_installed"]:
+        info("配置: xray 未安装, 跳过刷新 (独立运行/安装前场景)")
+    else:
+        fails.append("配置")
+        fail('配置: 刷新未完成 (未见 "无变化/落盘" 里程碑) — 查看 /tmp/unlockCheck.out')
+
+    # ④ xray (主动核验兜底: log 解析遗漏也能抓住非 active)
+    if m["xray_not_installed"] or m["xray_no_service"]:
+        info("xray: 未安装/无 systemd service, 跳过核验")
+    elif svc_exists("xray"):
+        if svc_active("xray"):
+            note = "已重启加载新配置" if m["xray_restarted"] else "配置无变化, 未重启"
+            ok(f"xray: active ({note})")
+        else:
+            fails.append("xray")
+            fail(f"xray: is-active = {svc_state('xray')} → journalctl -u xray -n 20")
+    else:
+        info("xray: 本机无 xray.service, 跳过核验")
+
+    # 错误行 / 超时 / 退出码 / 完成标记
+    for e in errors:
+        fail(f"脚本错误: {e}")
+    if errors:
+        fails.append("错误日志")
+    if timed_out:
+        fails.append("超时")
+        fail("运行超时已终止 (可经 MANAGE_UNLOCK_TIMEOUT 调整, 默认 600s)")
+    if not timed_out and proc_rc != 0:
+        fails.append("退出码")
+        fail(f"unlockCheck.sh 退出码 {proc_rc}")
+    if not m["done"]:
+        fails.append("完成标记")
+        fail('未见 "===== unlockCheck.sh 完成 =====" (流程未走完)')
+
+    if fails:
+        msg(f"{C_RED}{C_BOLD}❌ 闭环 {len(fails)} 处异常: {', '.join(fails)}{C_RESET}")
+        return 1
+    msg(f"{C_GREEN}{C_BOLD}✅ 闭环完成: 重测 → 上报 → 配置刷新 → xray 全部正常{C_RESET}")
     return 0
 
 
-ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+def action_unlock_check(args):
+    title("🔓 流媒体解锁检测 (重测 → 上报面板 → 刷新 Xray 配置)")
+
+    script = _locate_unlock_script()
+    if not script:
+        return 1
+
+    _clear_result_cache()
+
+    section("执行 unlockCheck.sh (前台运行, 实时回显 + 落盘 /tmp/unlockCheck.out)")
+    info(f"脚本: {script}")
+    info("全流程自动执行: 检测 1-3 分钟 → 上报面板 → 拉取配置 → 按需重启 xray")
+
+    try:
+        timeout = int(os.environ.get("MANAGE_UNLOCK_TIMEOUT", "600"))
+    except ValueError:
+        timeout = 600
+    timeout = max(60, timeout)
+
+    try:
+        proc_rc, m, errors, timed_out = _run_unlock_script(script, timeout)
+    except KeyboardInterrupt:
+        warn("已中断 (缓存已清, 重新运行将完整重测)")
+        return 1
+
+    _show_raw_results()
+    return _summarize_unlock(proc_rc, m, errors, timed_out)
 
 
 def _dump_if_nonempty(path, empty_warn):
@@ -1005,26 +1186,50 @@ def action_logs(args):
 
 # ============================================================
 # 子命令 7: 更新本地脚本 (从 NODEHUB_URL 重新下载)
+# 含 manage.py / manage.sh 自身: 经 manage.sh 入口运行的节点每次已是
+# 最新 (远程优先), 此处自更新覆盖直接 `python3 ~/manage.py` 的用法
 # ============================================================
 def action_update(args):
     title("📥 更新本地脚本")
     if not CFG.nodehub_url:
         die("NODEHUB_URL 未配置, 无法下载")
 
-    for name in ("nodeAgent.sh", "nodeMonitor.sh", "unlockCheck.sh"):
+    for name in ("nodeAgent.sh", "nodeMonitor.sh", "unlockCheck.sh", "manage.py", "manage.sh"):
         info(f"更新 {name} ...")
+        url = f"{CFG.nodehub_url}/{name}"
         dest = os.path.join(HOME, name)
         try:
-            data = http_get(f"{CFG.nodehub_url}/{name}", timeout=30, tries=3)
-            with open(dest, "wb") as f:
-                f.write(data)
-            os.chmod(dest, 0o755)
-            if os.path.getsize(dest) > 0:
-                ok(f"{name} 更新成功 ({os.path.getsize(dest)} bytes)")
-            else:
-                fail(f"{name} 更新后为空")
+            data = http_get(url, timeout=30, tries=3)
         except Exception:
-            fail(f"{name} 下载失败")
+            fail(f"{name} 下载失败 ({url})")
+            continue
+        # 内容校验与 FetchValidated 同口径: 非空 + #! 开头
+        if not data or data[:2] != b"#!":
+            fail(f"{name} 下载内容异常 (空/非脚本), 跳过")
+            continue
+        # manage.py 追加语法校验 (compile 仅解析不执行, 坏文件绝不落盘)
+        if name.endswith(".py"):
+            try:
+                compile(data.decode("utf-8"), name, "exec")
+            except (UnicodeDecodeError, SyntaxError, ValueError) as e:
+                fail(f"{name} 语法校验失败, 跳过更新: {e}")
+                continue
+        # 原子替换: 下载到临时文件再 os.replace — manage.py 运行中替换自身
+        # 安全 (解释器已加载旧文件), 不会观察到半截写入
+        tmp = dest + ".new"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, dest)
+        except OSError as e:
+            fail(f"{name} 写入失败: {e}")
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            continue
+        ok(f"{name} 更新成功 ({len(data)} bytes)")
 
     if confirm("是否重启 cron 以立即应用 nodeAgent/nodeMonitor 更新?"):
         if systemctl("restart", "cron") == 0 or systemctl("restart", "crond") == 0:
@@ -1075,7 +1280,7 @@ def show_menu():
         node_line += f" | {CFG.root_domain}"
     msg(f"  {C_GRAY}{node_line}{C_RESET}")
     msg()
-    msg(f"  {C_CYAN} 1{C_RESET}) 🔓 流媒体解锁检测")
+    msg(f"  {C_CYAN} 1{C_RESET}) 🔓 流媒体解锁重测 (上报+刷新配置)")
     msg(f"  {C_CYAN} 2{C_RESET}) 🩺 节点故障自检")
     msg(f"  {C_CYAN} 3{C_RESET}) 📊 查看节点状态")
     msg(f"  {C_CYAN} 4{C_RESET}) 🔄 重启服务")
@@ -1127,7 +1332,7 @@ def usage():
   python3 manage.py <子命令>     非交互执行单个操作
 
 子命令:
-  unlock            重新测试流媒体解锁 (清缓存重跑)
+  unlock            重测解锁→上报面板→刷新 Xray 配置 (自动闭环; 退出码 0/1)
   check             节点故障自检 (服务/端口/配置/证书/磁盘/网络)
   status            查看节点状态摘要
   restart <svc>     重启服务 (xray|nginx|stat|cron|all)

@@ -2655,8 +2655,11 @@ Step4_5_LaunchUnlockCheck() {
 # Step 4.6: 部署 manage.py + manage.sh 兼容入口到 ~/ (节点运维菜单)
 # manage.py: 菜单主体 (python3 标准库实现, 由 manage.sh 改造而来);
 #            职责: 重新测试流媒体解锁 / 节点故障自检 / 重启服务 / 同步 SSL 等
-# manage.sh: 薄包装兼容入口 — 历史用法 `sh ~/manage.sh <子命令>` 继续可用,
-#            定位 manage.py 后 exec python3 转发 (退出码/TTY 透传)
+# manage.sh: 兼容入口 + 远程优先自更新 — 历史用法 `sh ~/manage.sh <子命令>`
+#            继续可用; 每次运行先从 NODEHUB_URL 拉最新 manage.py
+#            (非空+#!+py_compile 三关校验, ≤15s 超时) 替换 ~/manage.py 后
+#            exec, 拉取/校验失败自动回退本地副本 (MANAGE_LOCAL=1 可跳过)
+#            → 资源站改 manage.py 即全量节点生效, 无需逐台重装
 # 下载统一走 FetchValidated script (非空 + #! 开头校验 + 脏文件自愈)
 # 容错: 运维脚本非节点运行必需, 下载失败仅告警不中断安装
 # ============================================================
