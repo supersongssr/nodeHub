@@ -985,7 +985,7 @@ def nginx_declared_proto_ports():
             continue
         proto = 'udp' if re.search(r'\s(udp|quic)([\s;]|$)', line) else 'tcp'
         after = re.sub(r'.*listen\s+', '', line, count=1)
-        token = re.split(r'[\s;]', after, 1)[0]
+        token = re.split(r'[\s;]', after, maxsplit=1)[0]
         port = token.rsplit(':', 1)[-1]
         if re.fullmatch(r'[0-9]+', port):
             ports.add((proto, int(port)))
@@ -1381,7 +1381,7 @@ def check_nginx_certs():
                     if not re.search(r'\sssl_certificate\s', line):
                         continue
                     after = re.sub(r'.*ssl_certificate\s+', '', line, count=1)
-                    token = re.split(r'[;\s]', after, 1)[0]
+                    token = re.split(r'[;\s]', after, maxsplit=1)[0]
                     if token.startswith('/'):
                         certs.add(token)
         except OSError:
