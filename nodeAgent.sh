@@ -362,6 +362,32 @@ CleanLogs() {
     _lc_paths="${LOG_CLEAN_PATHS:-/var/log/nginx/*.log /var/log/xray/*.log}"
     _lc_freed_kb=0
     _lc_detail=""
+    _lc_logrotate_fixed=0
+
+    # 超限说明正规轮转缺失或失效, 立即部署/修复规则; 不依赖安装器重跑。
+    EnsureLogrotate() {
+        command -v logrotate >/dev/null 2>&1 || {
+            if command -v apt-get >/dev/null 2>&1; then
+                apt-get update -qq >/dev/null 2>&1 || true
+                DEBIAN_FRONTEND=noninteractive apt-get install -y logrotate >/dev/null 2>&1 || true
+            fi
+        }
+        command -v logrotate >/dev/null 2>&1 || return 1
+        mkdir -p /etc/logrotate.d 2>/dev/null || return 1
+        cat > /etc/logrotate.d/nodehub <<'LOGROTATE_EOF'
+/var/log/nginx/*.log /var/log/xray/*.log /root/nodeLogs {
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    maxsize 100M
+}
+LOGROTATE_EOF
+        logrotate --debug /etc/logrotate.d/nodehub >/dev/null 2>&1
+    }
 
     # 1) 普通日志文件 — 超阈值逐个截断 (truncate 保 inode, 服务无需 reopen)
     if [ "$_lc_max_mb" -gt 0 ]; then
@@ -372,6 +398,14 @@ CleanLogs() {
                 _lc_kb=$(wc -c < "$_lc_f" 2>/dev/null) || continue
                 _lc_kb=$((_lc_kb / 1024))
                 [ "$_lc_kb" -lt $((_lc_max_mb * 1024)) ] && continue
+                if [ "$_lc_logrotate_fixed" -eq 0 ]; then
+                    if EnsureLogrotate; then
+                        _lc_detail="${_lc_detail}  logrotate 缺失/规则异常，已自动部署修复\n"
+                    else
+                        _lc_detail="${_lc_detail}  警告: logrotate 自动部署失败\n"
+                    fi
+                    _lc_logrotate_fixed=1
+                fi
                 if : > "$_lc_f" 2>/dev/null; then
                     _lc_freed_kb=$((_lc_freed_kb + _lc_kb))
                     _lc_detail="${_lc_detail}  ✂ ${_lc_f} ($((_lc_kb / 1024))MB) 已清空

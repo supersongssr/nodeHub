@@ -17,6 +17,7 @@ node proxy scripts hub — V2「瘦节点、胖面板」架构的代理节点脚
 | `manage.py` / `manage.sh` | 节点运维交互菜单（自检 / 状态 / 重启服务 / 同步 SSL / 日志 / 更新 / 重装），Python 3 标准库实现；`manage.sh` 为兼容入口薄包装（定位并 `exec python3 manage.py`，历史用法 `sh ~/manage.sh <子命令>` 不变）。 |
 | `unlockCheck.sh` | IP 服务解锁检测（流媒体 / AI / 社交 / 搜索），结果上报 `/api/node/unlock_check` 后重新拉取 Xray `config.json`（此刻面板才含解锁数据）并按需重启 xray（内容无变化不重启；校验/预检/回滚保护，方案见 [`plans/unlock/unlock-不阻塞.md`](plans/unlock/unlock-不阻塞.md)）。 |
 | `scripts/auto-renew-ssl.sh` | SSL 证书按需续期 / 部署（仅剩余 <30 天或本地缺失时同步，`--install-cron` 注册每晚 04:15 任务）。 |
+| `scripts/jp_sites_check.py` | 日本电商网站 IPv4 支持检测（Sofmap / とらのあな / アニメイト通販 / ゲーマーズ / メロンブックス；这些站点会 403 屏蔽海外·数据中心 IP，按实测拦截页指纹〔アクセス制限 / 海外からのアクセス制限 / 伪装维护页〕+ 状态码判定 支持/被屏蔽/未知，强制 IPv4、纯标准库，结果 JSON 落 `/tmp/jp_sites_check_result.json`，`--json` 机器可读、`--proxy` 可测其他出口、`--site` 可单测）。 |
 
 ## 目录
 

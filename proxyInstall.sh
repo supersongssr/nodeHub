@@ -2713,12 +2713,47 @@ SelfDestruct() {
 
 
 # ============================================================
+# 日志轮转部署 — nginx/xray + nodeLogs
+# ============================================================
+DeployLogrotate() {
+    command -v logrotate >/dev/null 2>&1 || {
+        if command -v apt-get >/dev/null 2>&1; then
+            apt-get update -qq >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive apt-get install -y logrotate >/dev/null 2>&1 || true
+        fi
+    }
+    if ! command -v logrotate >/dev/null 2>&1; then
+        log warn "logrotate 未能安装，日志体积兜底清理仍可工作"
+        return 0
+    fi
+    mkdir -p /etc/logrotate.d 2>/dev/null || true
+    cat > /etc/logrotate.d/nodehub <<'LOGROTATE_EOF'
+/var/log/nginx/*.log /var/log/xray/*.log /root/nodeLogs {
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    maxsize 100M
+}
+LOGROTATE_EOF
+    if logrotate --debug /etc/logrotate.d/nodehub >/dev/null 2>&1; then
+        log info "nginx/xray/nodeLogs logrotate 已配置 (100M, 保留7份)"
+    else
+        log warn "logrotate 配置校验失败: /etc/logrotate.d/nodehub"
+    fi
+}
+
+# ============================================================
 # 主流程
 # ============================================================
 Main() {
     LoadEnv
     DetectPanel
     InitSystem
+    DeployLogrotate
     Step0_ApplyId
     Step1_Register
     # node_name 解析与持久化 (= node_id, alias 展示名)
