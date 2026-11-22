@@ -29,6 +29,11 @@ proxyDiagnose.py — 代理服务 (xray / nginx / 代理安装环境) 故障诊�
     检出封锁时随机开临时端口交叉验证 端口级/IP级)
   · conntrack 表打满 → 丢包 → 内存耗尽硬死锁 (103.173.155.212 根因; 常因 sysctl
     空值坏行静默失效回退默认 8192)
+  · 被动丢包检测 (TCP 重传率/网卡丢包/softnet 积压/接收缓冲压力; 双时间窗 = 自启动
+    累计 + ~5s 实时窗, 纯内核计数器 0 探测流量 — 主动 ping/mtr 类既耗节点流量又常被
+    上游禁 ICMP 而 100% 误报全断; 低流量/刚重启节点样本不足自动降级跳过, 不误报) —
+    线路劣化无宕机无错误日志、常规检查全 PASS, 只能靠计数器发现 (23.148.12.137
+    根因: 累计重传率 8.5% → BBR 单连接估宽仅数百 Kbps, 用户"流量表现差"直接根源)
   · 本周期出站流量 (vnstat tx × NODE_TRAFFIC_RESETDAY, 配 LIMIT 时限额提醒)
 
 设计原则:
@@ -94,7 +99,10 @@ USAGE = """\
   python3 proxyDiagnose.py --target env         # 只查安装环境 (磁盘/内存/DNS/依赖/锁)
   python3 proxyDiagnose.py --target net         # 只查网络与防火墙 (含 NODE_PORT 对外可达性
                                                 #   + 大陆 tcping 被墙检测, 检出封锁时随机开
-                                                #   临时端口交叉验证 端口级/IP级)
+                                                #   临时端口交叉验证 端口级/IP级
+                                                #   + 被动丢包检测: TCP重传/网卡丢包/softnet
+                                                #   /接收缓冲, 纯内核计数器 0 探测流量,
+                                                #   低流量节点样本不足自动降级跳过)
   python3 proxyDiagnose.py --target cert        # 只查 TLS 证书
   python3 proxyDiagnose.py --target outbound    # 只查出站连通性 (IPv4/IPv6 web)
   python3 proxyDiagnose.py --target traffic     # 只查本周期流量 (vnstat tx)
@@ -1459,7 +1467,7 @@ NET_PROBE = {'listen': None, 'external': None}
 
 
 def check_net():
-    say('网络与防火墙 (iptables / ufw / firewalld / SELinux / conntrack / sysctl / NODE_PORT 对外可达与大陆 tcping)')
+    say('网络与防火墙 (iptables / ufw / firewalld / SELinux / conntrack / sysctl / NODE_PORT 对外可达与大陆 tcping / 被动丢包)')
 
     # NW1. iptables DROP/REJECT 规则 (可能拦截代理端口)
     if has('iptables'):
@@ -1588,6 +1596,9 @@ def check_net():
     else:
         note('云安全组备忘: 云厂商安全组 (AWS SG / 阿里云安全组 / GCP 防火墙) 需在控制台单独放行端口; '
              '本地无法检测, 本次无外部探测证据 (跳过/服务不可用) 或本地未监听已有 FAIL 项, 不计 WARN')
+
+    # NW12. 被动丢包检测 — 纯内核计数器, 0 探测流量 (低流量节点样本不足自动降级)
+    check_net_packetloss()
 
 
 def _read_proc(path):
@@ -2132,6 +2143,200 @@ def check_node_port_cn_tcping():
         else:
             print(f'{C_DIM}    └─ 对照上表: 新端口通 → 端口级封锁 (换端口可救); 新端口大陆也断 → IP 级封锁{C_RESET}')
     result(xc_lvl, xc_code, xc_title, xc_detail)
+
+
+# ============================================================
+# 被动丢包检测 (NW12) — 纯内核计数器, 0 探测流量
+#
+# 为什么被动: 主动探测 (ping/mtr/iperf) 要花节点流量 (限额节点心疼), 且常被上游
+#   QoS/禁 ICMP 掐死 — 实测 (2026-11-21, 23.148.12.137) 该机大陆方向 ICMP 100%
+#   丢包而 TCP 业务正常, 主动 ping 类检测在这种场景只会误报"全断"。而内核的 TCP
+#   重传/超时/网卡丢包计数器是用户真实业务流量自己"测"出来的, 不花 1 字节流量。
+# 真实案例 (23.148.12.137): CPU/内存/带宽全空闲、BBR+fq 已开, 但累计 TCP 重传率
+#   8.5% (1690万/1.99亿 seg)、RTO 超时 1650 万次, 实时连接重传 3.5%-13%, BBR 估宽
+#   仅数百 Kbps — 用户"流量表现一直很差"的直接根源; 此类线路劣化不宕机、无错误
+#   日志、常规检查全 PASS, 只能靠内核计数器发现。
+# 双时间窗: ① 自启动累计 (长周期权威) ② ~5s 实时窗口 (捕捉"正在发生", 避免长
+#   uptime 均值稀释)。样本不足 (累计 < PKTLOSS_MIN_CUM seg / 窗口新增 <
+#   PKTLOSS_MIN_LIVE seg) 自动降级为 note 跳过 — 低流量/刚重启节点不误报。
+# ============================================================
+PKTLOSS_SAMPLE_SEC = 5        # 实时窗口时长
+PKTLOSS_MIN_CUM = 100000      # 累计 OutSegs 样本门槛 (低于此比例无统计意义)
+PKTLOSS_MIN_LIVE = 2000       # 窗口内新增 OutSegs 样本门槛 (≈300 KB/s 业务量)
+PKTLOSS_WARN_PCT = 3.0        # 重传率 WARN 线 (跨境回中国线路常态 1-2%, 留余量)
+PKTLOSS_FAIL_PCT = 6.0        # 重传率 FAIL 线 (23.148.12.137 实测 8.5% 即此量级)
+
+
+def _proc_table(path, prefix):
+    """解析 /proc/net/{snmp,netstat} 的 <prefix>: 段 → {字段名: 值} (名称行与数值行位置对齐)"""
+    try:
+        with open(path) as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return {}
+    keys = None
+    for line in lines:
+        if not line.startswith(prefix + ':'):
+            continue
+        cols = line.split()[1:]
+        if keys is None:
+            keys = cols
+        else:
+            return {k: int(v) for k, v in zip(keys, cols)
+                    if re.fullmatch(r'-?\d+', v)}
+    return {}
+
+
+def _tcp_snmp():
+    """/proc/net/snmp Tcp 段 (OutSegs/RetransSegs/InErrs ..., 自启动累计)"""
+    return _proc_table('/proc/net/snmp', 'Tcp')
+
+
+def _tcp_ext():
+    """/proc/net/netstat TcpExt 段 (TCPTimeouts/PruneCalled ..., 自启动累计)"""
+    return _proc_table('/proc/net/netstat', 'TcpExt')
+
+
+def _iface_drop_stats():
+    """UP 状态网卡的收发包/丢包累计计数 (排除 lo 与未 UP 口; 无流量口不列)"""
+    out = {}
+    try:
+        names = sorted(os.listdir('/sys/class/net'))
+    except OSError:
+        return out
+    for name in names:
+        if name == 'lo':
+            continue
+        d = os.path.join('/sys/class/net', name)
+        if _read_proc(os.path.join(d, 'operstate')) != 'up':
+            continue
+        st = {}
+        for k in ('rx_packets', 'rx_dropped', 'tx_packets', 'tx_dropped'):
+            st[k] = to_int(_read_proc(os.path.join(d, 'statistics', k)), 0)
+        if st['rx_packets'] or st['tx_packets']:
+            out[name] = st
+    return out
+
+
+def _softnet_dropped():
+    """/proc/net/softnet_stat 第2列 (十六进制) = softirq 积压丢包, 求和 (自启动累计)"""
+    total = 0
+    try:
+        with open('/proc/net/softnet_stat') as fh:
+            for line in fh:
+                cols = line.split()
+                if len(cols) >= 2:
+                    total += int(cols[1], 16)
+    except (OSError, ValueError):
+        pass
+    return total
+
+
+def _uptime_days():
+    try:
+        with open('/proc/uptime') as fh:
+            return int(float(fh.read().split()[0]) // 86400)
+    except (OSError, ValueError, IndexError):
+        return -1
+
+
+def check_net_packetloss():
+    """NW12. 被动丢包检测: TCP 重传 / 网卡丢包 / softnet 积压 / 接收缓冲压力, 0 探测流量"""
+    # 远程目标模式: 内核计数器属于本机而非目标节点, 读出来无意义 (与 NW9 同口径)
+    target_ip = (ENV.get('NODE_TARGET_IP') or '').strip()
+    if target_ip and f' {target_ip} ' not in f' {host_ips()} ':
+        note(f'远程目标模式: 被动丢包检测读取的是【本机】内核计数器 (NODE_TARGET_IP={target_ip} 非本机), '
+             '对目标节点无意义, 跳过 (要看目标机丢包, 在目标机上跑或在目标机 --host 远程诊断)')
+        return
+
+    snap1 = (_tcp_snmp(), _tcp_ext(), _iface_drop_stats(), _softnet_dropped())
+    time.sleep(PKTLOSS_SAMPLE_SEC)
+    snap2 = (_tcp_snmp(), _tcp_ext(), _iface_drop_stats(), _softnet_dropped())
+    up_d = _uptime_days()
+    up_s = f'近 {up_d} 天' if up_d > 0 else ('不足 1 天' if up_d == 0 else '自启动起')
+
+    # ---- L1. TCP 层: 重传率 (累计 + 实时窗口, 双窗取严重者) ----
+    out_c = snap1[0].get('OutSegs', 0)
+    re_c = snap1[0].get('RetransSegs', 0)
+    out_l = max(snap2[0].get('OutSegs', 0) - out_c, 0)
+    re_l = max(snap2[0].get('RetransSegs', 0) - re_c, 0)
+    to_c = snap1[1].get('TCPTimeouts', 0)
+    to_l = max(snap2[1].get('TCPTimeouts', 0) - to_c, 0)
+    to_s = f'RTO 超时累计 {to_c} 次' + (f', 实时窗口内新增 {to_l} 次' if to_l else '')
+
+    pct_c = re_c * 100.0 / out_c if out_c >= PKTLOSS_MIN_CUM else None
+    pct_l = re_l * 100.0 / out_l if out_l >= PKTLOSS_MIN_LIVE else None
+    if pct_c is None and pct_l is None:
+        # 低流量保护: 样本不足时比例无统计意义, 只提示不报警
+        note(f'TCP 丢包检测样本不足: 累计 OutSegs {out_c} (<{PKTLOSS_MIN_CUM}) 且实时窗口新增 '
+             f'{out_l} (<{PKTLOSS_MIN_LIVE}) — 低流量/刚重启节点属正常, 有真实业务流量后再测才有意义')
+    else:
+        parts = []
+        if pct_c is not None:
+            parts.append(f'累计 {pct_c:.1f}% ({re_c}/{out_c} seg, {up_s})')
+        if pct_l is not None:
+            parts.append(f'实时 {PKTLOSS_SAMPLE_SEC}s 窗口 {pct_l:.1f}% ({re_l}/{out_l} seg)')
+        worst = max(p for p in (pct_c, pct_l) if p is not None)
+        if worst >= PKTLOSS_FAIL_PCT:
+            result('FAIL', 'NET_LOSS_RETRANS_HIGH',
+                   'TCP 重传率严重偏高: ' + ', '.join(parts),
+                   f'重传率 ≥{PKTLOSS_FAIL_PCT:.0f}% 属严重线路丢包 (参考: 23.148.12.137 实测 8.5% 时 '
+                   'BBR 单连接估宽仅数百 Kbps, 用户"流量表现差"的直接根源)。' + to_s + '。'
+                   '排查: ① mtr/traceroute 分段定位 (注意 ICMP 可能被上游禁/QoS, ping 全丢 ≠ 线路断, '
+                   '以本计数器为准) ② ss -ti 看单连接 retrans/delivery_rate ③ 处置: 套 CDN/加中转/'
+                   '换线路 — 调参救不了物理丢包')
+        elif worst >= PKTLOSS_WARN_PCT:
+            result('WARN', 'NET_LOSS_RETRANS_ELEVATED',
+                   'TCP 重传率偏高: ' + ', '.join(parts),
+                   f'跨境回中国线路高峰期常态 1-2%, ≥{PKTLOSS_WARN_PCT:.0f}% 说明线路劣化 (拥塞/丢包), '
+                   '用户侧表现为降速/卡顿。' + to_s + '。持续恶化或已影响体验时: mtr 分段定位 + '
+                   'CDN/中转/换线路')
+        else:
+            result('PASS', 'NET_LOSS_RETRANS_OK',
+                   'TCP 重传率正常: ' + ', '.join(parts),
+                   to_s + '; 跨境线路 1-2% 属常态, 本机未见异常')
+
+    # ---- L2. 链路层: 网卡丢包 (累计 + 实时窗口) + softirq 积压 ----
+    bad_if, live_drop, per_if = [], False, []
+    zero = {'rx_packets': 0, 'rx_dropped': 0, 'tx_packets': 0, 'tx_dropped': 0}
+    for name in sorted(snap2[2]):
+        c2 = snap2[2][name]
+        c1 = snap1[2].get(name) or zero
+        d_rx = max(c2['rx_dropped'] - c1['rx_dropped'], 0)
+        d_tx = max(c2['tx_dropped'] - c1['tx_dropped'], 0)
+        live_drop = live_drop or bool(d_rx or d_tx)
+        pct = c2['rx_dropped'] * 100.0 / c2['rx_packets'] if c2['rx_packets'] else 0.0
+        per_if.append(f"{name}: rx丢 {c2['rx_dropped']}/{c2['rx_packets']} ({pct:.2f}%), tx丢 {c2['tx_dropped']}")
+        if c2['rx_dropped'] >= 100000 or c2['tx_dropped'] >= 100000 \
+           or (c2['rx_packets'] >= 100000 and pct >= 1.0) or d_rx or d_tx:
+            bad_if.append(name)
+    sn = snap2[3]
+    sn_s = f'softnet 积压丢包 {sn}' if sn else 'softnet 积压丢包 0'
+    if bad_if or sn >= 10000:
+        result('WARN', 'NET_IFACE_DROPS',
+               '网卡/内核层丢包: ' + (f"网卡[{','.join(bad_if)}] 累计丢包超阈值, " if bad_if else '')
+               + sn_s + (' (且实时窗口内仍在增加 → 正在发生)' if live_drop else ''),
+               'rx_dropped 常见根因: ① 网卡 ring buffer 不足 (ethtool -G 查看/调大) ② softirq 积压 '
+               '(softnet_stat 第2列; vCPU 少/中断集中 → irqbalance/RSS 分散) ③ conntrack 打满 (见 '
+               'NW6/NW7) ④ 虚拟化/驱动层丢包。计数自启动累计, 偶发少量不影响业务, 持续增长才需处置。'
+               '明细: ' + '; '.join(per_if))
+    else:
+        result('PASS', 'NET_IFACE_DROPS_OK', f'网卡/内核层丢包正常 ({sn_s})',
+               '; '.join(per_if) if per_if else '无 UP 状态且带流量的网卡')
+
+    # ---- L3. TCP 接收缓冲压力 (内核被迫修剪/丢乱序队列 → 窗口坍塌, 等效丢包降速) ----
+    pr = sum(snap1[1].get(k, 0) for k in ('PruneCalled', 'RcvPruned', 'OfoPruned'))
+    mp = snap1[1].get('TCPMemoryPressures', 0)
+    if mp > 0 or pr >= 10000:
+        result('WARN', 'NET_TCP_MEMPRESSURE',
+               f'TCP 接收缓冲吃紧: 内存压力 {mp} 次, 修剪/丢弃乱序队列 {pr} 次 ({up_s})',
+               'rmem_max/tcp_rmem 偏小 → 高带宽×高 RTT (跨太平洋 BDP) 下内核被迫修剪接收队列 → '
+               '接收窗口坍塌降速 (网卡计数器干净但用户仍慢, 等效丢包)。调大: '
+               'net.core.rmem_max=33554432 + net.ipv4.tcp_rmem="4096 87380 33554432" '
+               '(proxyInstall.sh 的 TuneKernelForProxy 已自动处理)')
+    else:
+        result('PASS', 'NET_TCP_MEMPRESSURE_OK',
+               f'TCP 接收缓冲无压力 (修剪 {pr} 次, 内存压力 {mp} 次, {up_s})')
 
 
 # ============================================================
