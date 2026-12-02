@@ -20,6 +20,10 @@
 #       紧急截断 + journald/apt 缓存收缩 + Telegram 告警 (2026-10-29 事故:
 #       198.12.124.74 ss-server fd 泄漏错误死循环, syslog/daemon.log 各 11G
 #       写满 30G 根盘; CleanLogs 白名单未覆盖 rsyslog 家族, 本巡检按水位兜底)
+#       日志策略自愈 (EnsureJournaldCap / EnsureLogrotate) — 每轮上报前幂等巡检: journald
+#       SystemMaxUse 钉在巡检阈值之下 (默认 150M < 200M), logrotate 规则去重 + 每小时调度;
+#       根治 2026-11-30 多节点「journald 超 200MB」反复告警 (journald 默认上限 = 根盘 10%,
+#       vacuum 后继续增长必然再次越线), CleanLogs 退化为纯安全网
 # 约束: 严禁在节点端进行流量计算、单位换算或清零操作
 # ============================================================
 
@@ -348,19 +352,218 @@ CheckVnstatHealth() {
 }
 
 # ============================================================
+# 日志策略自愈 (EnsureJournaldCap + EnsureLogrotate) — 「日志自动清理」反复告警根治
+# 方案: plans/log-clean-root-fix.md
+# 背景 (2026-11-30 多节点): CleanLogs 反复推送「journald 超 200MB 阈值, 已兜底截断 (209MB→128MB)」。
+#   根因: journald 自身默认上限 SystemMaxUse = 根盘 10% (封顶 4G), 远高于本脚本 200MB 巡检阈值;
+#   vacuum 不改变 journald 上限 → 继续增长再次越线 → 再 vacuum 再告警 (阈值与上限不一致 = 死循环)。
+#   同告警的文件分支另有两处失效: 发行版每日只跑一次 logrotate (maxsize 100M 日内不生效);
+#   apt nginx 自带 /etc/logrotate.d/nginx 按字母序先加载, nodehub 规则里的 nginx 路径被判 duplicate
+#   跳过 (logrotate 3.21 实测, 退出码 1)。
+# 设计:
+#   * 每轮上报前幂等巡检 (成本 = 读两个小文件), 内容一致零动作; 不一致才写 (临时文件 + mv 原子落盘)
+#   * 自愈在前 (Main: EnsureJournaldCap → EnsureLogrotate → CleanLogs), CleanLogs 阈值/截断逻辑
+#     不变, 退化为纯安全网 (理论上不再触发); 告警文案按触发源动态生成
+#   * 失败去重: 状态文件 ~/nodeAgent.{journald,logrotate}.state (ok/fail), 仅 ok→fail 迁移 warn 一次,
+#     持续失败 debug 静默, 恢复 info (与 CheckVnstatHealth 同口径)
+# 约束: 恒 return 0 (EnsureLogrotate 失败返回 1 供调用方拼文案, 自身不阻断); 非 systemd / 无 journalctl
+#       / 只读 /etc 均静默降级, 期间 CleanLogs 继续兜底
+# ============================================================
+
+# EnsureJournaldCap — journald 持久日志体积上限自愈
+#   * drop-in /etc/systemd/journald.conf.d/99-nodehub.conf, 唯一指令 SystemMaxUse=<cap>M
+#     (/etc 下 admin 优先; 99- 排最后覆盖其他 drop-in; SystemMaxFileSize 不写, 默认取上限 1/8 ≈ 19M)
+#   * cap = JOURNALD_MAX_USE_MB (可选) 否则 LOG_CLEAN_JOURNAL_MB × 3/4 (默认 150M), 且强制 < 阈值 —
+#     两数绑定派生, 改阈值不会再失配; LOG_CLEAN_JOURNAL_MB=0 (关闭巡检) 则不接管
+#   * 生效: systemctl restart systemd-journald — man systemd-journald.service: 服务 stdout/stderr 流
+#     fd 存于 PID 1 fd store, restart 不中断 (stop/start 才会断); 运行时门禁 FileDescriptorStoreMax>0,
+#     否则不重启 (配置待下次开机生效, 期间仍靠 vacuum 兜底)
+#   * 仅持久 journal (/var/log/journal 存在) 才重启 + 主动 vacuum 到 cap: journald 只在轮转时按上限
+#     回收归档, 不主动收缩则本轮 CleanLogs 仍按旧体积越线告警
+EnsureJournaldCap() {
+    _jc_trip_mb="${LOG_CLEAN_JOURNAL_MB:-200}"
+    case "$_jc_trip_mb" in ''|*[!0-9]*) _jc_trip_mb=200 ;; esac
+    [ "$_jc_trip_mb" -gt 0 ] || return 0
+    _jc_cap_mb="${JOURNALD_MAX_USE_MB:-$((_jc_trip_mb * 3 / 4))}"
+    case "$_jc_cap_mb" in ''|*[!0-9]*) _jc_cap_mb=$((_jc_trip_mb * 3 / 4)) ;; esac
+    [ "$_jc_cap_mb" -lt "$_jc_trip_mb" ] || _jc_cap_mb=$((_jc_trip_mb * 3 / 4))
+    command -v systemctl >/dev/null 2>&1 || return 0
+    [ -d /run/systemd/system ] || return 0
+
+    _jc_conf=/etc/systemd/journald.conf.d/99-nodehub.conf
+    _jc_want="# NodeHub nodeAgent.sh:EnsureJournaldCap 维护 (幂等覆写, 勿手改; 调整用 .env JOURNALD_MAX_USE_MB)
+# journald 持久日志上限, 须低于 LOG_CLEAN_JOURNAL_MB=${_jc_trip_mb} 巡检阈值, 否则反复告警
+[Journal]
+SystemMaxUse=${_jc_cap_mb}M"
+    _jc_state_f=~/nodeAgent.journald.state
+    _jc_prev=$(cat "$_jc_state_f" 2>/dev/null || true)
+
+    if [ "$(cat "$_jc_conf" 2>/dev/null)" = "$_jc_want" ]; then
+        printf 'ok\n' > "$_jc_state_f" 2>/dev/null || true
+        [ "$_jc_prev" = "fail" ] && log info "journald 上限配置已恢复一致: SystemMaxUse=${_jc_cap_mb}M"
+        log debug "日志策略巡检: journald 上限 SystemMaxUse=${_jc_cap_mb}M 已就位"
+        return 0
+    fi
+
+    if ! { mkdir -p "${_jc_conf%/*}" 2>/dev/null \
+            && printf '%s\n' "$_jc_want" > "${_jc_conf}.tmp.$$" 2>/dev/null \
+            && mv -f "${_jc_conf}.tmp.$$" "$_jc_conf" 2>/dev/null; }; then
+        rm -f "${_jc_conf}.tmp.$$" 2>/dev/null || true
+        printf 'fail\n' > "$_jc_state_f" 2>/dev/null || true
+        if [ "$_jc_prev" != "fail" ]; then
+            log warn "journald 上限配置写入失败: ${_jc_conf} (只读 /etc / 权限异常?) — 期间 CleanLogs 仍按 ${_jc_trip_mb}MB 兜底 vacuum, 告警不会停"
+        else
+            log debug "journald 上限配置持续写入失败 (已告警过, 静默)"
+        fi
+        return 0
+    fi
+
+    _jc_note="无持久 journal (仅 tmpfs), 配置待持久化后生效"
+    if [ -d /var/log/journal ]; then
+        _jc_fdmax=$(systemctl show systemd-journald -p FileDescriptorStoreMax 2>/dev/null | cut -d= -f2)
+        if [ "${_jc_fdmax:-0}" -gt 0 ] 2>/dev/null; then
+            if systemctl restart systemd-journald 2>/dev/null; then
+                _jc_note="已重启 journald 生效"
+            else
+                _jc_note="journald 重启失败 (配置已落盘, 下次重启后生效)"
+            fi
+        else
+            _jc_note="无 fd store 的旧 systemd, 未重启 journald (避免断服务 stdout 流), 配置下次重启生效"
+        fi
+        # journald 仅在轮转时按上限回收归档 → 主动收缩一次, 否则本轮 CleanLogs 仍按旧体积越线
+        command -v journalctl >/dev/null 2>&1 && journalctl --vacuum-size="${_jc_cap_mb}M" >/dev/null 2>&1 || true
+    fi
+    printf 'ok\n' > "$_jc_state_f" 2>/dev/null || true
+    log info "journald 上限已配置: ${_jc_conf} SystemMaxUse=${_jc_cap_mb}M (巡检阈值 ${_jc_trip_mb}MB) — ${_jc_note}"
+    return 0
+}
+
+# _LogrotatePaths — nodehub 规则接管的日志路径 (与已有规则去重后输出, 空格分隔)
+#   logrotate 对同一 pattern 先加载者生效, 后加载者判 duplicate 跳过且退出码 1;
+#   /etc/logrotate.d 按字母序加载, apt nginx 自带 nginx 规则 (daily, 无 maxsize) 先于 nodehub →
+#   凡已有其他规则提及该目录 (nginx / xray), nodehub 不再重复声明; 无人管的路径才接管
+#   (源码编译 nginx / 未装发行版规则 / 2026-10-29 那类节点仍需 nodehub 兜住 nginx 日志)
+_LogrotatePaths() {
+    _lr_p="/var/log/nginx/*.log /var/log/xray/*.log ${HOME}/nodeLogs"
+    _lr_others=$(grep -ls '/var/log/' /etc/logrotate.d/* | grep -v nodehub 2>/dev/null || true)
+    _lr_c=""
+    for _lr_f in $_lr_others; do _lr_c="${_lr_c}$(cat "$_lr_f" 2>/dev/null)"; done
+    case "$_lr_c" in *'/var/log/nginx'*) _lr_p="$(printf '%s' "$_lr_p" | sed 's#/var/log/nginx/\*\.log ##')" ;; esac
+    case "$_lr_c" in *'/var/log/xray'*)  _lr_p="$(printf '%s' "$_lr_p" | sed 's#/var/log/xray/\*\.log ##')"  ;; esac
+    printf '%s' "$_lr_p"
+}
+
+# EnsureLogrotate [1] — 正规轮转规则 + 每小时调度, 幂等部署 (每轮上报前巡检)
+#   * 规则 /etc/logrotate.d/nodehub: daily + maxsize 100M + rotate 7 + compress (写入前 --debug 校验)
+#   * 调度 /etc/cron.d/nodehub-logrotate: 每小时执行 logrotate /etc/logrotate.conf — 发行版默认每日一次
+#     (cron.daily 或 logrotate.timer), maxsize 只在被调用时检查, 高流量节点 access.log 日增数百 MB
+#     日内即破 512MB 兜底阈值; 每小时执行后单文件稳定 ~100-125M。cron.d 默认 PATH 不含 sbin → 写绝对路径
+#   * 参数 1 (CleanLogs 发现超限时传入): logrotate 二进制缺失允许 apt-get 安装; 缺省巡检模式不装
+#     (避免全部节点无谓跑 apt), 仅在已装时校准规则/调度
+#   * 返回: 0 已就位/已修复; 1 未安装 (巡检模式) 或写入/校验失败。自身按状态文件去重告警
+#          (巡检模式); 参数 1 模式不在此告警, 由调用方 CleanLogs 拼入告警明细
+EnsureLogrotate() {
+    _lr_force="${1:-0}"
+    _lr_state_f=~/nodeAgent.logrotate.state
+    _lr_prev=$(cat "$_lr_state_f" 2>/dev/null || true)
+
+    if ! command -v logrotate >/dev/null 2>&1; then
+        if [ "$_lr_force" = "1" ] && command -v apt-get >/dev/null 2>&1; then
+            apt-get update -qq >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive apt-get install -y logrotate >/dev/null 2>&1 || true
+        fi
+        command -v logrotate >/dev/null 2>&1 || {
+            if [ "$_lr_force" = "1" ]; then
+                printf 'fail\n' > "$_lr_state_f" 2>/dev/null || true
+            else
+                log debug "日志策略巡检: logrotate 未安装 (巡检模式不装, 发现超限时再装)"
+            fi
+            return 1
+        }
+    fi
+
+    _lr_rule=/etc/logrotate.d/nodehub
+    _lr_want="$(_LogrotatePaths) {
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    maxsize 100M
+}"
+    _lr_fixed=""
+    _lr_ok=1
+    if [ "$(cat "$_lr_rule" 2>/dev/null)" != "$_lr_want" ]; then
+        if mkdir -p /etc/logrotate.d 2>/dev/null \
+            && printf '%s\n' "$_lr_want" > "${_lr_rule}.tmp.$$" 2>/dev/null \
+            && logrotate --debug "${_lr_rule}.tmp.$$" >/dev/null 2>&1 \
+            && mv -f "${_lr_rule}.tmp.$$" "$_lr_rule" 2>/dev/null; then
+            _lr_fixed="规则"
+        else
+            rm -f "${_lr_rule}.tmp.$$" 2>/dev/null || true
+            _lr_ok=0
+        fi
+    fi
+
+    # 每小时调度 (有 cron.d 的标准 cron/crond 布局才部署)
+    _lr_bin=$(command -v logrotate)
+    _lr_cron=/etc/cron.d/nodehub-logrotate
+    _lr_cron_want="# NodeHub nodeAgent.sh:EnsureLogrotate 维护 (勿手改) — 每小时执行, 让 logrotate.d/nodehub 的 maxsize 100M 生效
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+17 * * * * root ${_lr_bin} /etc/logrotate.conf >/dev/null 2>&1"
+    if [ -d /etc/cron.d ]; then
+        if [ "$(cat "$_lr_cron" 2>/dev/null)" != "$_lr_cron_want" ]; then
+            if printf '%s\n' "$_lr_cron_want" > "${_lr_cron}.tmp.$$" 2>/dev/null \
+                && mv -f "${_lr_cron}.tmp.$$" "$_lr_cron" 2>/dev/null; then
+                _lr_fixed="${_lr_fixed:+${_lr_fixed}+}调度"
+            else
+                rm -f "${_lr_cron}.tmp.$$" 2>/dev/null || true
+                _lr_ok=0
+            fi
+        fi
+    fi
+
+    if [ "$_lr_ok" -eq 1 ]; then
+        printf 'ok\n' > "$_lr_state_f" 2>/dev/null || true
+        if [ -n "$_lr_fixed" ]; then
+            log info "logrotate 已部署/修复: ${_lr_fixed} ($(_LogrotatePaths)), 每小时按 maxsize 100M 轮转"
+        elif [ "$_lr_prev" = "fail" ]; then
+            log info "logrotate 规则/调度已恢复一致"
+        else
+            log debug "日志策略巡检: logrotate 规则与每小时调度已就位"
+        fi
+        return 0
+    fi
+    printf 'fail\n' > "$_lr_state_f" 2>/dev/null || true
+    if [ "$_lr_force" != "1" ]; then
+        if [ "$_lr_prev" != "fail" ]; then
+            log warn "logrotate 规则/每小时调度写入失败: ${_lr_rule} / ${_lr_cron} (只读 /etc?) — 发现超限时日志只能截断, 无法保留轮转历史"
+        else
+            log debug "logrotate 规则/调度持续写入失败 (已告警过, 静默)"
+        fi
+    fi
+    return 1
+}
+
+# ============================================================
 # 日志自动清理 — 体积超阈值时自动截断 + Telegram 提醒 (兜底安全网)
 # 背景: 2026-10-29 事故 (185.119.19.105): 节点未安装 logrotate, nginx access.log
 #       (代理流量 referer 带 x_padding, 单行 ~2KB) 9 天刷至 5.1G, 把 9.7G 根盘
 #       写满 (100%), nginx 写日志报 No space left on device, 服务异常。
-# 功能 (每轮上报前巡检, 与 logrotate 互补 — logrotate 负责正规轮转压缩,
-#       本功能兜底防「未装/失效时日志无限增长写满盘」):
+# 功能 (每轮上报前巡检; 根治手段是上方 EnsureJournaldCap / EnsureLogrotate, 本函数
+#       是其失效时的最后一道安全网, 阈值与截断逻辑不随自愈改变):
 #   * LOG_CLEAN_PATHS (默认 nginx/xray 日志 + ~/nodeLogs) 中单文件超过
 #     LOG_CLEAN_MAX_MB (默认 512, 0=关闭) → 截断清空 (保留 inode, nginx 等
-#     持有 fd 的服务无需 reopen 即继续写入; 严禁 rm — fd 未关闭空间不回收)
+#     持有 fd 的服务无需 reopen 即继续写入; 严禁 rm — fd 未关闭空间不回收);
+#     超限即说明正规轮转缺失/失效 → EnsureLogrotate 1 (允许装 logrotate) 就地修复
 #   * /var/log/journal 体积超过 LOG_CLEAN_JOURNAL_MB (默认 200, 0=关闭) →
 #     journalctl --vacuum-size 收缩 (仅持久盘部分; /run 下 tmpfs 不占磁盘)
-#   * 实际发生清理时 log warn (默认 TG_NOTIFY_LEVEL=warn 即推送 Telegram,
-#     附清理明细/释放量/处置建议); 无超限 → log debug 静默留痕不推送
+#   * 实际发生清理时 log warn (默认 TG_NOTIFY_LEVEL=warn 即推送 Telegram),
+#     处置建议按触发源动态生成 (journald → 查上限配置; 文件 → 源头减量);
+#     无超限 → log debug 静默留痕不推送
 #   * 清理后从 0 重新增长, 再达阈值才会再次触发 (天然防刷屏, 无需状态文件)
 # 约束: 恒 return 0 不阻断上报; 文件不存在/无权限/非 systemd 环境均静默跳过
 # ============================================================
@@ -372,31 +575,6 @@ CleanLogs() {
     _lc_detail=""
     _lc_logrotate_fixed=0
 
-    # 超限说明正规轮转缺失或失效, 立即部署/修复规则; 不依赖安装器重跑。
-    EnsureLogrotate() {
-        command -v logrotate >/dev/null 2>&1 || {
-            if command -v apt-get >/dev/null 2>&1; then
-                apt-get update -qq >/dev/null 2>&1 || true
-                DEBIAN_FRONTEND=noninteractive apt-get install -y logrotate >/dev/null 2>&1 || true
-            fi
-        }
-        command -v logrotate >/dev/null 2>&1 || return 1
-        mkdir -p /etc/logrotate.d 2>/dev/null || return 1
-        cat > /etc/logrotate.d/nodehub <<'LOGROTATE_EOF'
-/var/log/nginx/*.log /var/log/xray/*.log /root/nodeLogs {
-    daily
-    rotate 7
-    missingok
-    notifempty
-    compress
-    delaycompress
-    copytruncate
-    maxsize 100M
-}
-LOGROTATE_EOF
-        logrotate --debug /etc/logrotate.d/nodehub >/dev/null 2>&1
-    }
-
     # 1) 普通日志文件 — 超阈值逐个截断 (truncate 保 inode, 服务无需 reopen)
     if [ "$_lc_max_mb" -gt 0 ]; then
         # shellcheck disable=SC2086  # 故意分词: LOG_CLEAN_PATHS 支持多路径/glob
@@ -407,8 +585,8 @@ LOGROTATE_EOF
                 _lc_kb=$((_lc_kb / 1024))
                 [ "$_lc_kb" -lt $((_lc_max_mb * 1024)) ] && continue
                 if [ "$_lc_logrotate_fixed" -eq 0 ]; then
-                    if EnsureLogrotate; then
-                        _lc_detail="${_lc_detail}  logrotate 缺失/规则异常，已自动部署修复\n"
+                    if EnsureLogrotate 1; then
+                        _lc_detail="${_lc_detail}  logrotate 规则/每小时调度缺失或失效, 已自动部署修复\n"
                     else
                         _lc_detail="${_lc_detail}  警告: logrotate 自动部署失败\n"
                     fi
@@ -445,15 +623,31 @@ LOGROTATE_EOF
 
     # 3) 有实际清理 → log warn (默认阈值即推送 Telegram); 否则 debug 静默留痕
     if [ -n "$_lc_detail" ]; then
+        # 处置建议按触发源生成 (此前为静态文本: journald 越线却建议装 logrotate / 精简 access_log, 二者对 journald 无效)
+        _lc_advice=""
+        case "$_lc_detail" in
+            *journald*)
+                _lc_advice="${_lc_advice}
+  · journald 越线 — 正常由 nodeAgent EnsureJournaldCap 写入 SystemMaxUse 自限在阈值之下, 越线即自愈失效, 核对:
+      cat /etc/systemd/journald.conf.d/99-nodehub.conf
+      systemd-analyze cat-config systemd/journald.conf | grep -i maxuse   (是否被排序更靠后的 drop-in 覆盖)
+      grep journald ~/nodeLogs | tail -3   (写入失败 / 旧 systemd 未重启 / 重启失败)" ;;
+        esac
+        case "$_lc_detail" in
+            *"✂ /"*)
+                _lc_advice="${_lc_advice}
+  · 文件越线 — logrotate 已每小时按 maxsize 100M 轮转仍超限 = 单小时增量 >400MB, 需源头减量:
+      代理站点 nginx access_log off (面板 proxy.conf server 块) 或精简 log_format (去 \$http_referer 可缩 90%+)" ;;
+        esac
         log warn "日志自动清理 — 单文件超 ${_lc_max_mb}MB / journald 超 ${_lc_jmax_mb}MB 阈值, 已兜底截断:
 ${_lc_detail}释放约 $((_lc_freed_kb / 1024))MB
-处置建议: 安装 logrotate 实现正规轮转 (apt-get install -y logrotate);
-          高流量代理站点建议关闭或精简 access_log (去 referer 字段可缩 90%+)"
+处置建议 (按触发源):${_lc_advice}"
     else
-        log debug "日志清理巡检: 无超限日志 (阈值 单文件${_lc_max_mb}MB / journald${_lc_jmax_mb}MB)"
+        log debug "日志清理巡检: 无超限日志 (阈值 单文件${_lc_max_mb}MB / journald${_lc_jmax_mb}MB; journald 上限由 EnsureJournaldCap 自限)"
     fi
     return 0
 }
+
 
 # ============================================================
 # 磁盘水位巡检 + 紧急日志清理 — 根分区超阈值时自动清 /var/log 大文件 + TG 告警
@@ -1873,7 +2067,9 @@ RunPatches() {
 Main() {
     LoadEnv
     CheckDiskUsage   # 磁盘水位巡检: 根分区超阈值紧急清 /var/log 大文件 + TG 告警 (2026-10-29 ss-server 死循环刷 syslog 事故)
-    CleanLogs   # 日志超阈值兜底清理 + TG 提醒 (防 logrotate 缺失致日志写满盘, 2026-10-29 事故)
+    EnsureJournaldCap   # 日志策略自愈 1: journald SystemMaxUse 钉在巡检阈值之下 (根治 journald 反复越线告警, plans/log-clean-root-fix.md)
+    EnsureLogrotate    # 日志策略自愈 2: logrotate 规则 (与发行版规则去重) + 每小时调度, 幂等 (不装包, 超限时 CleanLogs 再装)
+    CleanLogs   # 日志超阈值兜底清理 + TG 提醒 (上两步失效时的安全网, 2026-10-29 事故)
     CheckVnstatHealth   # vnstat 停摆巡检: 状态迁移告警一次, 不阻断后续上报
     CollectRawTraffic
     CollectVnstatTraffic

@@ -2713,8 +2713,55 @@ SelfDestruct() {
 
 
 # ============================================================
-# 日志轮转部署 — nginx/xray + nodeLogs
+# 日志策略部署 — journald 上限 + logrotate 规则 (去重) + 每小时调度
+# 与 nodeAgent.sh: EnsureJournaldCap / EnsureLogrotate 同口径 (两个脚本各自独立下发给节点, 按惯例双写;
+# 存量节点由 nodeAgent 每轮幂等巡检自愈, 本函数保证新装/重装节点安装期即就位)。
+# 方案: plans/log-clean-root-fix.md
 # ============================================================
+DeployLogPolicy() {
+    DeployJournaldCap
+    DeployLogrotate
+}
+
+# journald 持久日志上限 — 默认 SystemMaxUse = 根盘 10% (封顶 4G), 远高于 nodeAgent 200MB 巡检阈值,
+# vacuum 后继续增长必然反复越线告警; 钉在阈值 × 3/4 (150M) 让 journald 自限。
+# 生效需重启 journald: 服务 stdout/stderr 流 fd 存于 PID 1 fd store, restart 不中断 (man systemd-journald.service)
+DeployJournaldCap() {
+    command -v systemctl >/dev/null 2>&1 || { log debug "无 systemctl, 跳过 journald 上限配置"; return 0; }
+    [ -d /run/systemd/system ] || { log debug "非 systemd 环境, 跳过 journald 上限配置"; return 0; }
+    _jd_conf=/etc/systemd/journald.conf.d/99-nodehub.conf
+    _jd_cap_mb="${JOURNALD_MAX_USE_MB:-150}"
+    case "$_jd_cap_mb" in ''|*[!0-9]*) _jd_cap_mb=150 ;; esac
+    mkdir -p "${_jd_conf%/*}" 2>/dev/null || { log warn "journald 上限配置目录创建失败: ${_jd_conf%/*}"; return 0; }
+    cat > "${_jd_conf}.tmp.$$" <<JD_EOF
+# NodeHub proxyInstall.sh:DeployJournaldCap / nodeAgent.sh:EnsureJournaldCap 维护 (幂等覆写, 勿手改; 调整用 .env JOURNALD_MAX_USE_MB)
+# journald 持久日志上限, 须低于 LOG_CLEAN_JOURNAL_MB=200 巡检阈值, 否则反复告警
+[Journal]
+SystemMaxUse=${_jd_cap_mb}M
+JD_EOF
+    if ! mv -f "${_jd_conf}.tmp.$$" "$_jd_conf" 2>/dev/null; then
+        rm -f "${_jd_conf}.tmp.$$" 2>/dev/null || true
+        log warn "journald 上限配置写入失败: ${_jd_conf} (nodeAgent 每轮巡检会重试)"
+        return 0
+    fi
+    if [ -d /var/log/journal ]; then
+        if systemctl restart systemd-journald 2>/dev/null; then
+            journalctl --vacuum-size="${_jd_cap_mb}M" >/dev/null 2>&1 || true
+            log info "journald 持久日志上限已配置并生效: ${_jd_conf} SystemMaxUse=${_jd_cap_mb}M"
+        else
+            log warn "journald 上限配置已写入但重启失败 (下次重启后生效): ${_jd_conf}"
+        fi
+    else
+        log info "journald 上限配置已写入 (当前无持久 journal, 持久化后生效): ${_jd_conf}"
+    fi
+    return 0
+}
+
+# logrotate 规则 + 每小时调度
+#   * 规则路径与 /etc/logrotate.d 已有规则去重: logrotate 对同一 pattern 先加载者生效, 后加载者判 duplicate
+#     跳过且退出码 1; apt nginx 自带 nginx 规则 (daily, 无 maxsize) 先于 nodehub 加载 → 已有人管的目录不重复声明
+#   * 每小时执行 (cron.d, 绝对路径): 发行版默认每日一次, maxsize 100M 日内不生效, 高流量节点 access.log
+#     日增数百 MB 即破 nodeAgent 512MB 兜底阈值
 DeployLogrotate() {
     command -v logrotate >/dev/null 2>&1 || {
         if command -v apt-get >/dev/null 2>&1; then
@@ -2723,12 +2770,19 @@ DeployLogrotate() {
         fi
     }
     if ! command -v logrotate >/dev/null 2>&1; then
-        log warn "logrotate 未能安装，日志体积兜底清理仍可工作"
+        log warn "logrotate 未能安装，日志体积兜底清理仍可工作 (nodeAgent 发现超限时会重试安装)"
         return 0
     fi
     mkdir -p /etc/logrotate.d 2>/dev/null || true
-    cat > /etc/logrotate.d/nodehub <<'LOGROTATE_EOF'
-/var/log/nginx/*.log /var/log/xray/*.log /root/nodeLogs {
+
+    _lr_paths="/var/log/nginx/*.log /var/log/xray/*.log /root/nodeLogs"
+    _lr_others=$(grep -ls '/var/log/' /etc/logrotate.d/* | grep -v nodehub 2>/dev/null || true)
+    _lr_c=""
+    for _lr_f in $_lr_others; do _lr_c="${_lr_c}$(cat "$_lr_f" 2>/dev/null)"; done
+    case "$_lr_c" in *'/var/log/nginx'*) _lr_paths="$(printf '%s' "$_lr_paths" | sed 's#/var/log/nginx/\*\.log ##')" ;; esac
+    case "$_lr_c" in *'/var/log/xray'*)  _lr_paths="$(printf '%s' "$_lr_paths" | sed 's#/var/log/xray/\*\.log ##')"  ;; esac
+    cat > /etc/logrotate.d/nodehub <<LOGROTATE_EOF
+${_lr_paths} {
     daily
     rotate 7
     missingok
@@ -2740,10 +2794,25 @@ DeployLogrotate() {
 }
 LOGROTATE_EOF
     if logrotate --debug /etc/logrotate.d/nodehub >/dev/null 2>&1; then
-        log info "nginx/xray/nodeLogs logrotate 已配置 (100M, 保留7份)"
+        log info "logrotate 规则已配置 (100M, 保留7份): $(printf '%s' "$_lr_paths" | tr '
+' ' ')"
     else
         log warn "logrotate 配置校验失败: /etc/logrotate.d/nodehub"
     fi
+
+    _lr_bin=$(command -v logrotate)
+    if [ -d /etc/cron.d ]; then
+        cat > /etc/cron.d/nodehub-logrotate <<CRON_EOF
+# NodeHub proxyInstall.sh:DeployLogrotate / nodeAgent.sh:EnsureLogrotate 维护 (勿手改) — 每小时执行, 让 logrotate.d/nodehub 的 maxsize 100M 生效
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+17 * * * * root ${_lr_bin} /etc/logrotate.conf >/dev/null 2>&1
+CRON_EOF
+        log info "logrotate 每小时调度已配置: /etc/cron.d/nodehub-logrotate"
+    else
+        log debug "无 /etc/cron.d, 跳过 logrotate 每小时调度 (沿用发行版每日调度)"
+    fi
+    return 0
 }
 
 # ============================================================
@@ -2753,7 +2822,7 @@ Main() {
     LoadEnv
     DetectPanel
     InitSystem
-    DeployLogrotate
+    DeployLogPolicy
     Step0_ApplyId
     Step1_Register
     # node_name 解析与持久化 (= node_id, alias 展示名)
