@@ -38,6 +38,8 @@ _SCRIPT_NAME="${0##*/}"
 #   * 节流: _TG_THROTTLE_SEC 内只推送一次 (防 cron 高频刷屏), 设 0 关闭
 #   * 兼容旧版 .env: 未配置 TELEGRAM_BOT_TOKEN / TG_BOT_TOKEN 则静默跳过
 #   * 变量优先级: TELEGRAM_BOT_TOKEN > TG_BOT_TOKEN (chat 同理)
+#   * 论坛群 (开启话题/topic 的 supergroup) 支持 TG_MESSAGE_THREAD_ID 路由到
+#     指定话题; 未配置时不传该参数 (消息落 General/默认话题), 兼容普通群
 # ============================================================
 TG_NOTIFY_LEVEL="${TG_NOTIFY_LEVEL:-warn}"
 _TG_THROTTLE_SEC="${TG_NOTIFY_THROTTLE:-1800}"   # 默认 30 分钟
@@ -105,6 +107,7 @@ NotifyTG() {
     _tg_text="$2"
     _tg_token="${TELEGRAM_BOT_TOKEN:-${TG_BOT_TOKEN:-}}"
     _tg_chat="${TELEGRAM_CHAT_ID:-${TG_CHAT_ID:-}}"
+    _tg_thread="${TG_MESSAGE_THREAD_ID:-}"   # 论坛群话题 ID (可选, 未配置=默认话题)
     # 兼容旧版 .env: 未配置则静默跳过, 不影响主流程
     { [ -z "$_tg_token" ] || [ -z "$_tg_chat" ]; } && return 0
 
@@ -117,9 +120,14 @@ NotifyTG() {
         echo "$_now" > "$_tg_marker" 2>/dev/null || true
     fi
 
+    # 组装 curl 参数 (set -- 重建位置参数, 便于按条件追加 message_thread_id;
+    # 函数内位置参数已先行存入 _tg_* 变量, 覆盖安全)
+    set -- --data-urlencode "chat_id=${_tg_chat}" \
+           --data-urlencode "text=${_tg_text}"
+    [ -n "$_tg_thread" ] && set -- "$@" --data-urlencode "message_thread_id=${_tg_thread}"
+
     curl -sS --connect-timeout 5 --max-time 15 \
-        --data-urlencode "chat_id=${_tg_chat}" \
-        --data-urlencode "text=${_tg_text}" \
+        "$@" \
         "https://api.telegram.org/bot${_tg_token}/sendMessage" >/dev/null 2>&1 || true
 }
 
