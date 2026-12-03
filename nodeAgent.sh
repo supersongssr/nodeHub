@@ -43,7 +43,8 @@ _SCRIPT_NAME="${0##*/}"
 #   * 兼容旧版 .env: 未配置 TELEGRAM_BOT_TOKEN / TG_BOT_TOKEN 则静默跳过
 #   * 变量优先级: TELEGRAM_BOT_TOKEN > TG_BOT_TOKEN (chat 同理)
 #   * 论坛群 (开启话题/topic 的 supergroup) 支持 TG_MESSAGE_THREAD_ID 路由到
-#     指定话题; 未配置时不传该参数 (消息落 General/默认话题), 兼容普通群
+#     指定话题; 未配置 (缺失) 时默认 13; 显式置空 (TG_MESSAGE_THREAD_ID=) 才不传
+#     该参数 (消息落 General/默认话题), 兼容普通群
 # ============================================================
 TG_NOTIFY_LEVEL="${TG_NOTIFY_LEVEL:-warn}"
 _TG_THROTTLE_SEC="${TG_NOTIFY_THROTTLE:-1800}"   # 默认 30 分钟
@@ -111,7 +112,7 @@ NotifyTG() {
     _tg_text="$2"
     _tg_token="${TELEGRAM_BOT_TOKEN:-${TG_BOT_TOKEN:-}}"
     _tg_chat="${TELEGRAM_CHAT_ID:-${TG_CHAT_ID:-}}"
-    _tg_thread="${TG_MESSAGE_THREAD_ID:-}"   # 论坛群话题 ID (可选, 未配置=默认话题)
+    _tg_thread="${TG_MESSAGE_THREAD_ID-13}"   # 论坛群话题 ID: 缺失→默认 13; 显式置空→不传 (兼容普通群)
     # 兼容旧版 .env: 未配置则静默跳过, 不影响主流程
     { [ -z "$_tg_token" ] || [ -z "$_tg_chat" ]; } && return 0
 
