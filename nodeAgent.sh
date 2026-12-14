@@ -2069,7 +2069,10 @@ Main() {
     LoadEnv
     CheckDiskUsage   # 磁盘水位巡检: 根分区超阈值紧急清 /var/log 大文件 + TG 告警 (2026-10-29 ss-server 死循环刷 syslog 事故)
     EnsureJournaldCap   # 日志策略自愈 1: journald SystemMaxUse 钉在巡检阈值之下 (根治 journald 反复越线告警, plans/log-clean-root-fix.md)
-    EnsureLogrotate    # 日志策略自愈 2: logrotate 规则 (与发行版规则去重) + 每小时调度, 幂等 (不装包, 超限时 CleanLogs 再装)
+    EnsureLogrotate || true   # 日志策略自愈 2: logrotate 规则 (与发行版规则去重) + 每小时调度, 幂等 (不装包, 超限时 CleanLogs 再装)
+    #   || true (must): 未装 logrotate 时巡检模式返回 1 (供 CleanLogs 的 if EnsureLogrotate 1 拼文案),
+    #   此处裸调用会触发 set -e → 脚本在自愈巡检处中断, CleanLogs/流量上报/SubmitStatus 全部不执行
+    #   (2026-12-06 事故: 62.105.220.106 未装 logrotate, 每轮运行必挂, 节点停止上报)
     CleanLogs   # 日志超阈值兜底清理 + TG 提醒 (上两步失效时的安全网, 2026-10-29 事故)
     CheckVnstatHealth   # vnstat 停摆巡检: 状态迁移告警一次, 不阻断后续上报
     CollectRawTraffic
