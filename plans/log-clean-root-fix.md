@@ -219,3 +219,43 @@ logrotate 二进制缺失时的 `apt-get install` 保持现状 (只在发现超�
 journalctl --since "-1 day" -o short | awk '{print $5}' | sort | uniq -c | sort -rn | head -10
 ```
 若大头是 sshd 爆破 (`Failed password`), 对症处置是禁用密码登录 / fail2ban, 而非继续放大日志配额。
+
+## 9. 追记 (2026-12-14): 节点 1291 / 209.141.35.23 「文件越线」告警复盘 — 自愈两点失效
+
+告警: 单文件超 512MB 兜底截断 access.log (711MB), 且文案声称「logrotate 规则/每小时调度缺失或
+失效, 已自动部署修复」— 但次日复查该节点 access.log 轮转后 10 小时又刷回 540MB, 复查发现
+所谓修复对 nginx 根本无效。
+
+### 9.1 根因一: §2B2 的「去重让位」逻辑放行了缺斤短两的发行版规则
+
+apt nginx 自带 `/etc/logrotate.d/nginx` 为 daily 且无 maxsize; 旧 `_LogrotatePaths()` 凡
+发行版规则提及 `/var/log/nginx` 即让位 → nodehub 规则只兜 xray/nodeLogs。每小时 cron 虽在跑,
+但 apt 规则无 maxsize、daily 间隔未到 → 日内完全不轮转 (轮转后 10h 刷回 540MB 再触兜底)。
+「去重让位」的前提是对方规则等效, 实际却把 nginx 日志交回给了最弱的规则。
+
+修复: 规则文件改名 `/etc/logrotate.d/00-nodehub` (include 按字母序加载, logrotate 对同一
+pattern 先加载者生效) — nodehub 恒定全量接管 nginx/xray/nodeLogs, 发行版规则被 duplicate
+跳过属预期 (postrotate 重载对 copytruncate 冗余); 旧文件 `nodehub` 残留每轮清理迁移。
+真实 logrotate 3.21 实测: `00-nodehub` 先加载生效, `nginx` 报 duplicate 整文件 skipping,
+解析继续, 00-nodehub 条目正常轮转 (maxsize 100M 单文件 200MB 实测即转)。
+
+### 9.2 根因二: error.log 洪水源头上游 (Plan §7 Q3 的落地)
+
+该节点 error.log 单日轮转掉 501MB, 源头是 `worker_connections 768` 被 XHTTP 代理并发打满,
+每秒刷 `[alert] worker_connections are not enough`; 同时 access.log 单行 referer 带
+`x_padding` (~2-4KB) — 轮转只是兜底, 不做源头减量必然反复越线。
+
+修复: 新增 `EnsureNginxTuning()` (Main 自愈链第 3 步, 幂等, 恒 return 0):
+* `/etc/nginx/conf.d/proxy.conf` 每个 server 块插 `access_log off;` (Q3 备选 B4 的节点侧兜底,
+  面板模板日后内置 off 则自然跳过);
+* `nginx.conf` worker_connections < 10240 (NGINX_WORKER_CONNECTIONS 可覆盖, 0=关) 时上调,
+  主上下文补 worker_rlimit_nofile = 2× (防 EMFILE 形同虚设);
+* 逐文件 .nodehub-bak 备份 → nginx -t 校验 → 失败整体回滚 + warn (state 去重一次) →
+  成功 nginx -s reload 一次。
+CleanLogs「文件越线」处置建议同步改为核对双自愈状态 (旧文案建议人工 access_log off, 已由自愈接管)。
+
+### 9.3 测试
+
+tests/test_node_agent_log_policy.bats: T7 重写 (00-nodehub 接管不让位 + 旧文件迁移), T9 文案
+断言更新, 新增 T10-T14 (EnsureNginxTuning 首次修复 / 幂等 / nginx -t 失败回滚与告警去重 /
+关闭开关与缺文件跳过 / worker_connections 已达标只补 access_log off)。15/15 绿。

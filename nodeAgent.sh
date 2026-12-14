@@ -20,8 +20,10 @@
 #       紧急截断 + journald/apt 缓存收缩 + Telegram 告警 (2026-10-29 事故:
 #       198.12.124.74 ss-server fd 泄漏错误死循环, syslog/daemon.log 各 11G
 #       写满 30G 根盘; CleanLogs 白名单未覆盖 rsyslog 家族, 本巡检按水位兜底)
-#       日志策略自愈 (EnsureJournaldCap / EnsureLogrotate) — 每轮上报前幂等巡检: journald
-#       SystemMaxUse 钉在巡检阈值之下 (默认 150M < 200M), logrotate 规则去重 + 每小时调度;
+#       日志策略自愈 (EnsureJournaldCap / EnsureLogrotate / EnsureNginxTuning) — 每轮上报前幂等巡检:
+#       journald SystemMaxUse 钉在巡检阈值之下 (默认 150M < 200M); logrotate 规则用 00- 前缀最先
+#       加载接管 nginx/xray (发行版自带规则 daily 无 maxsize 且先加载, 让位去重则每小时调度失效);
+#       nginx 代理站点 access_log off 源头减量 + worker_connections 上调 (防 [alert] 洪水刷爆 error.log);
 #       根治 2026-11-30 多节点「journald 超 200MB」反复告警 (journald 默认上限 = 根盘 10%,
 #       vacuum 后继续增长必然再次越线), CleanLogs 退化为纯安全网
 # 约束: 严禁在节点端进行流量计算、单位换算或清零操作
@@ -439,19 +441,16 @@ SystemMaxUse=${_jc_cap_mb}M"
     return 0
 }
 
-# _LogrotatePaths — nodehub 规则接管的日志路径 (与已有规则去重后输出, 空格分隔)
-#   logrotate 对同一 pattern 先加载者生效, 后加载者判 duplicate 跳过且退出码 1;
-#   /etc/logrotate.d 按字母序加载, apt nginx 自带 nginx 规则 (daily, 无 maxsize) 先于 nodehub →
-#   凡已有其他规则提及该目录 (nginx / xray), nodehub 不再重复声明; 无人管的路径才接管
-#   (源码编译 nginx / 未装发行版规则 / 2026-10-29 那类节点仍需 nodehub 兜住 nginx 日志)
+# _LogrotatePaths — nodehub 规则接管的日志路径 (固定全量, 不再向发行版规则让位)
+#   logrotate 对同一 pattern 先加载者生效, 后加载者判 duplicate 跳过 (退出码 1, cron 侧已丢弃);
+#   规则文件名用 00- 前缀 (EnsureLogrotate) 保证 nodehub 在 /etc/logrotate.d 的 include 字母序中
+#   最先加载 → nodehub 的 daily+maxsize 100M+每小时调度完整生效, 发行版规则被 duplicate 跳过
+#   属预期 (其 postrotate 重载对 copytruncate 冗余)。
+#   (2026-12-07 节点 1291 事故: 旧逻辑「凡发行版规则提及该目录即让位去重」, 而 apt nginx 自带
+#    规则恰是 daily 且无 maxsize → 每小时调度对 nginx 形同虚设, 轮转后 10 小时刷回 540MB 再次
+#    越线告警 — 向缺斤短两的规则让位正是本次失效根因)
 _LogrotatePaths() {
-    _lr_p="/var/log/nginx/*.log /var/log/xray/*.log ${HOME}/nodeLogs"
-    _lr_others=$(grep -ls '/var/log/' /etc/logrotate.d/* | grep -v nodehub 2>/dev/null || true)
-    _lr_c=""
-    for _lr_f in $_lr_others; do _lr_c="${_lr_c}$(cat "$_lr_f" 2>/dev/null)"; done
-    case "$_lr_c" in *'/var/log/nginx'*) _lr_p="$(printf '%s' "$_lr_p" | sed 's#/var/log/nginx/\*\.log ##')" ;; esac
-    case "$_lr_c" in *'/var/log/xray'*)  _lr_p="$(printf '%s' "$_lr_p" | sed 's#/var/log/xray/\*\.log ##')"  ;; esac
-    printf '%s' "$_lr_p"
+    printf '%s' "/var/log/nginx/*.log /var/log/xray/*.log ${HOME}/nodeLogs"
 }
 
 # EnsureLogrotate [1] — 正规轮转规则 + 每小时调度, 幂等部署 (每轮上报前巡检)
@@ -483,7 +482,12 @@ EnsureLogrotate() {
         }
     fi
 
-    _lr_rule=/etc/logrotate.d/nodehub
+    # 00- 前缀: /etc/logrotate.d 按 include 字母序加载, logrotate 对同一 pattern 先加载者生效
+    # (后加载者判 duplicate 跳过) → 00-nodehub 必先于 apt 自带 nginx 规则加载, nginx 日志才能完整
+    # 吃到本规则的 maxsize 100M + 每小时调度; 旧文件名 nodehub (字母序在 nginx 之后) 的 nginx 路径
+    # 曾被 duplicate 跳过 — 残留旧文件即清理迁移
+    _lr_rule=/etc/logrotate.d/00-nodehub
+    rm -f /etc/logrotate.d/nodehub 2>/dev/null || true
     _lr_want="$(_LogrotatePaths) {
     daily
     rotate 7
@@ -511,7 +515,7 @@ EnsureLogrotate() {
     # 每小时调度 (有 cron.d 的标准 cron/crond 布局才部署)
     _lr_bin=$(command -v logrotate)
     _lr_cron=/etc/cron.d/nodehub-logrotate
-    _lr_cron_want="# NodeHub nodeAgent.sh:EnsureLogrotate 维护 (勿手改) — 每小时执行, 让 logrotate.d/nodehub 的 maxsize 100M 生效
+    _lr_cron_want="# NodeHub nodeAgent.sh:EnsureLogrotate 维护 (勿手改) — 每小时执行, 让 logrotate.d/00-nodehub 的 maxsize 100M 生效
 SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
 17 * * * * root ${_lr_bin} /etc/logrotate.conf >/dev/null 2>&1"
@@ -547,6 +551,125 @@ PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
         fi
     fi
     return 1
+}
+
+# ============================================================
+# nginx 源头减量自愈 — EnsureNginxTuning (幂等, 每轮上报前巡检)
+# 背景 (2026-12-07 节点 1291 / 209.141.35.23「日志自动清理」告警复盘):
+#   * XHTTP 代理流量 referer 带 x_padding (单行 access 日志 ~2-4KB), access.log 每天轮转后
+#     10 小时即刷回 540MB — maxsize 100M 轮转只是兜底, 不做源头减量必然反复越线;
+#   * error.log 同期暴涨 (单日轮转掉 501MB): worker_connections 768 被代理并发打满, 每秒刷
+#     "[alert] worker_connections are not enough" — 不上调则 error.log 照样越线, 还直接限制
+#     节点代理并发能力。
+# 功能 (nginx 未装 → 静默跳过; 恒 return 0 不阻断上报):
+#   * /etc/nginx/conf.d/proxy.conf (面板下发的代理站点配置): 每个 server 块内插入
+#     "access_log off;" — 代理访问日志无审计价值, 源头减量; 已含 off / 文件不存在 /
+#     NGINX_ACCESS_LOG_OFF=0 → 跳过 (面板模板若已内置 off 同样自然跳过)
+#   * /etc/nginx/nginx.conf: worker_connections 低于 NGINX_WORKER_CONNECTIONS (默认 10240,
+#     0=关闭) 时上调, 并在主上下文补 worker_rlimit_nofile (2 × 值, 缺失才补) — 不设则 worker
+#     受系统 fd 软限 (常 1024) 约束, 上调形同虚设; 未找到 worker_connections 行 (非标准配置) → 不动
+#   * 修改前逐文件备份 (${conf}.nodehub-bak 覆盖式) → 全部改完 nginx -t 校验 → 失败整体回滚
+#     + warn (状态文件 ~/nodeAgent.nginx.state 去重只告一次) → 成功 nginx -s reload 一次
+#     (未运行则落盘待启动生效)
+# ============================================================
+EnsureNginxTuning() {
+    _nt_state_f=~/nodeAgent.nginx.state
+    _nt_prev=$(cat "$_nt_state_f" 2>/dev/null || true)
+    command -v nginx >/dev/null 2>&1 || {
+        printf 'ok\n' > "$_nt_state_f" 2>/dev/null || true
+        log debug "日志策略巡检: 未安装 nginx, 源头减量自愈跳过"
+        return 0
+    }
+
+    _nt_changed=""
+    _nt_touched=""
+    _nt_ok=1
+
+    # 1) 面板代理站点 access_log off (源头减量)
+    _nt_proxy=/etc/nginx/conf.d/proxy.conf
+    if [ "${NGINX_ACCESS_LOG_OFF:-1}" != "0" ] && [ -f "$_nt_proxy" ] \
+        && grep -q '^[[:space:]]*server[[:space:]]*[{]' "$_nt_proxy" \
+        && ! grep -q 'access_log off;' "$_nt_proxy"; then
+        cp -f "$_nt_proxy" "${_nt_proxy}.nodehub-bak" 2>/dev/null || true
+        if sed -i "/^[[:space:]]*server[[:space:]]*[{]/s/\$/\\n    access_log off;/" "$_nt_proxy" 2>/dev/null \
+            && grep -q 'access_log off;' "$_nt_proxy"; then
+            _nt_changed="proxy.conf access_log off"
+            _nt_touched="$_nt_touched $_nt_proxy"
+        else
+            cp -f "${_nt_proxy}.nodehub-bak" "$_nt_proxy" 2>/dev/null || true
+            _nt_ok=0
+        fi
+    fi
+
+    # 2) worker_connections 上调 (+ 主上下文 worker_rlimit_nofile 防 EMFILE)
+    _nt_wc="${NGINX_WORKER_CONNECTIONS:-10240}"
+    case "$_nt_wc" in ''|*[!0-9]*) _nt_wc=10240 ;; esac
+    _nt_main=/etc/nginx/nginx.conf
+    if [ "$_nt_wc" -gt 0 ] && [ -f "$_nt_main" ]; then
+        _nt_cur=$(grep -oE 'worker_connections[[:space:]]+[0-9]+' "$_nt_main" 2>/dev/null | head -n 1 | awk '{print $2}')
+        if [ -n "$_nt_cur" ] && [ "$_nt_cur" -lt "$_nt_wc" ]; then
+            cp -f "$_nt_main" "${_nt_main}.nodehub-bak" 2>/dev/null || true
+            if sed -i -E "s/(worker_connections[[:space:]]+)[0-9]+;/\1${_nt_wc};/" "$_nt_main" 2>/dev/null \
+                && grep -q "worker_connections[[:space:]]*${_nt_wc};" "$_nt_main"; then
+                :   # 主体替换成功, 继续补 rlimit
+            else
+                cp -f "${_nt_main}.nodehub-bak" "$_nt_main" 2>/dev/null || true
+                _nt_ok=0
+            fi
+            if [ "$_nt_ok" -eq 1 ] && ! grep -q 'worker_rlimit_nofile' "$_nt_main"; then
+                _nt_rl=$((_nt_wc * 2))
+                if sed -i "/^[[:space:]]*worker_processes[[:space:]].*;/s/\$/\\nworker_rlimit_nofile ${_nt_rl};/" "$_nt_main" 2>/dev/null \
+                    && grep -q "worker_rlimit_nofile ${_nt_rl};" "$_nt_main"; then
+                    :   # rlimit 补齐
+                else
+                    cp -f "${_nt_main}.nodehub-bak" "$_nt_main" 2>/dev/null || true
+                    _nt_ok=0
+                fi
+            fi
+            if [ "$_nt_ok" -eq 1 ]; then
+                _nt_changed="${_nt_changed:+${_nt_changed}+}nginx.conf worker_connections ${_nt_cur}→${_nt_wc}"
+                _nt_touched="$_nt_touched $_nt_main"
+            fi
+        fi
+    fi
+
+    # 3) 有修改 → nginx -t 校验 (失败整体回滚), 过 → reload (未运行则落盘待启动生效)
+    if [ -n "$_nt_touched" ]; then
+        if nginx -t >/dev/null 2>&1; then
+            if [ "$_nt_ok" -eq 1 ]; then
+                if nginx -s reload >/dev/null 2>&1; then
+                    _nt_changed="${_nt_changed} (已 reload 生效)"
+                else
+                    _nt_changed="${_nt_changed} (nginx 未运行, 已落盘待启动生效)"
+                fi
+            fi
+        else
+            for _nt_f in $_nt_touched; do
+                cp -f "${_nt_f}.nodehub-bak" "$_nt_f" 2>/dev/null || true
+            done
+            _nt_ok=0
+        fi
+    fi
+
+    # 4) 状态留痕 (与 EnsureJournaldCap 同口径: 失败 warn 去重一次, 恢复 info, 平时 debug)
+    if [ "$_nt_ok" -eq 1 ]; then
+        printf 'ok\n' > "$_nt_state_f" 2>/dev/null || true
+        if [ -n "$_nt_changed" ]; then
+            log info "nginx 源头减量已应用: ${_nt_changed}"
+        elif [ "$_nt_prev" = "fail" ]; then
+            log info "nginx 源头减量配置已恢复一致"
+        else
+            log debug "日志策略巡检: nginx access_log off / worker_connections 已就位"
+        fi
+        return 0
+    fi
+    printf 'fail\n' > "$_nt_state_f" 2>/dev/null || true
+    if [ "$_nt_prev" != "fail" ]; then
+        log warn "nginx 源头减量写入失败 (nginx -t 不过 / /etc 只读 / sed 异常), 已回滚 — access.log/error.log 将继续增长: 请人工核对 nginx -t 与 *.nodehub-bak 备份"
+    else
+        log debug "nginx 源头减量持续写入失败 (已告警过, 静默)"
+    fi
+    return 0
 }
 
 # ============================================================
@@ -637,8 +760,11 @@ CleanLogs() {
         case "$_lc_detail" in
             *"✂ /"*)
                 _lc_advice="${_lc_advice}
-  · 文件越线 — logrotate 已每小时按 maxsize 100M 轮转仍超限 = 单小时增量 >400MB, 需源头减量:
-      代理站点 nginx access_log off (面板 proxy.conf server 块) 或精简 log_format (去 \$http_referer 可缩 90%+)" ;;
+  · 文件越线 — 正常由 EnsureLogrotate (每小时 maxsize 100M 轮转) + EnsureNginxTuning (proxy.conf
+      access_log off 源头减量 / worker_connections 上调防 [alert] 洪水) 双自愈兜住, 越线即自愈失效
+      或单小时增量 >400MB, 核对:
+      grep -E \"nginx|logrotate\" ~/nodeLogs | tail -5   (自愈明细 / 写入失败告警)
+      cat ~/nodeAgent.nginx.state; nginx -t   (fail = /etc 只读或配置语法不过, 需人工)" ;;
         esac
         log warn "日志自动清理 — 单文件超 ${_lc_max_mb}MB / journald 超 ${_lc_jmax_mb}MB 阈值, 已兜底截断:
 ${_lc_detail}释放约 $((_lc_freed_kb / 1024))MB
@@ -2069,11 +2195,12 @@ Main() {
     LoadEnv
     CheckDiskUsage   # 磁盘水位巡检: 根分区超阈值紧急清 /var/log 大文件 + TG 告警 (2026-10-29 ss-server 死循环刷 syslog 事故)
     EnsureJournaldCap   # 日志策略自愈 1: journald SystemMaxUse 钉在巡检阈值之下 (根治 journald 反复越线告警, plans/log-clean-root-fix.md)
-    EnsureLogrotate || true   # 日志策略自愈 2: logrotate 规则 (与发行版规则去重) + 每小时调度, 幂等 (不装包, 超限时 CleanLogs 再装)
+    EnsureLogrotate || true   # 日志策略自愈 2: logrotate 规则 (00- 前缀最先加载接管发行版规则) + 每小时调度, 幂等 (不装包, 超限时 CleanLogs 再装)
     #   || true (must): 未装 logrotate 时巡检模式返回 1 (供 CleanLogs 的 if EnsureLogrotate 1 拼文案),
     #   此处裸调用会触发 set -e → 脚本在自愈巡检处中断, CleanLogs/流量上报/SubmitStatus 全部不执行
     #   (2026-12-06 事故: 62.105.220.106 未装 logrotate, 每轮运行必挂, 节点停止上报)
-    CleanLogs   # 日志超阈值兜底清理 + TG 提醒 (上两步失效时的安全网, 2026-10-29 事故)
+    EnsureNginxTuning   # 日志策略自愈 3: nginx 源头减量 — proxy.conf access_log off + worker_connections 上调 (恒 return 0; 2026-12-07 节点 1291 复盘)
+    CleanLogs   # 日志超阈值兜底清理 + TG 提醒 (上三步失效时的安全网, 2026-10-29 事故)
     CheckVnstatHealth   # vnstat 停摆巡检: 状态迁移告警一次, 不阻断后续上报
     CollectRawTraffic
     CollectVnstatTraffic

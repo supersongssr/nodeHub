@@ -8,9 +8,10 @@
 #   T4 写入失败 → warn 一次; 持续失败静默; 恢复 info
 #   T5 LOG_CLEAN_JOURNAL_MB=0 → 完全跳过
 #   T6 JOURNALD_MAX_USE_MB ≥ 阈值 → 强制回落阈值 × 3/4
-#   T7 logrotate 规则路径与发行版规则去重 (有/无 /etc/logrotate.d/nginx) + 每小时 cron.d 幂等
+#   T7 logrotate 规则 00- 前缀最先加载接管发行版 nginx 规则 (不再让位去重) + 旧文件迁移 + cron.d 幂等
 #   T8 EnsureLogrotate 巡检模式不装包 (返回 1, 不调 apt-get); 参数 1 时才装
 #   T9 CleanLogs 文案按触发源分流 (journald / 文件)
+#   T10-T14 EnsureNginxTuning: proxy.conf access_log off + worker_connections 上调 + nginx -t 回滚 + 关闭开关
 #
 # 隔离: HOME=mktemp; /etc、/run/systemd/system、/var/log/journal 在被测函数库里 sed 重定向到临时目录
 #       (测试机常为 root, chmod 挡不住, 必须改路径); systemctl/journalctl/logrotate/apt-get 全桩
@@ -93,14 +94,57 @@ EOF
 
     mkdir -p "${TEST_TMPDIR}/run/systemd/system" "${TEST_TMPDIR}/etc"
     export ETC="${TEST_TMPDIR}/etc"
+    # ---- nginx stub: -t 受 NGINX_T_RC 控制, -s reload 受 NGINX_RELOAD_RC 控制 ----
+    cat > "${STUB_BIN}/nginx" <<'EOF'
+#!/bin/sh
+printf 'nginx %s\n' "$*" >> "${CALLS:?}"
+case "$1" in
+    -t) exit "${NGINX_T_RC:-0}" ;;
+    -s) [ "$2" = "reload" ] && exit "${NGINX_RELOAD_RC:-0}" ;;
+esac
+exit 0
+EOF
+    chmod +x "${STUB_BIN}/nginx"
     export JD_CONF="${TEST_TMPDIR}/etc/systemd/journald.conf.d/99-nodehub.conf"
-    export LR_RULE="${TEST_TMPDIR}/etc/logrotate.d/nodehub"
+    export LR_RULE="${TEST_TMPDIR}/etc/logrotate.d/00-nodehub"
+    export LR_LEGACY="${TEST_TMPDIR}/etc/logrotate.d/nodehub"
     export LR_CRON="${TEST_TMPDIR}/etc/cron.d/nodehub-logrotate"
 }
 
 run_fn() { sh ${BATS_TRACE:-} "$WRAPPER" "${TEST_TMPDIR}/agent.lib.sh" "$@"; }
 calls() { grep -c "^$1" "$CALLS" 2>/dev/null || true; }
 tg_count() { [ -f "$TG_LOG" ] && grep -c -- "text=" "$TG_LOG" || echo 0; }
+
+# EnsureNginxTuning 测试夹具: 模拟发行版 nginx.conf (worker_connections 768) + 面板 proxy.conf (两个 server 块, 无 access_log off)
+make_nginx_tree() {
+    mkdir -p "$ETC/nginx/conf.d"
+    cat > "$ETC/nginx/nginx.conf" <<'EOF'
+user www-data;
+worker_processes auto;
+pid /run/nginx.pid;
+events {
+	worker_connections 768;
+}
+http {
+	access_log /var/log/nginx/access.log;
+	include /etc/nginx/conf.d/*.conf;
+}
+EOF
+    cat > "$ETC/nginx/conf.d/proxy.conf" <<'EOF'
+server {
+    listen 80;
+    server_name .xxti.top;
+    return 301 https://$host$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name .xxti.top;
+    location / {
+        proxy_pass http://127.0.0.1:10013;
+    }
+}
+EOF
+}
 
 # ---------------------------------------------------------------- T1
 @test "T1 journald drop-in 缺失: 写入 150M + 重启一次 + vacuum, info 不推 TG" {
@@ -189,28 +233,27 @@ tg_count() { [ -f "$TG_LOG" ] && grep -c -- "text=" "$TG_LOG" || echo 0; }
 }
 
 # ---------------------------------------------------------------- T7
-@test "T7 logrotate 规则: 与发行版 nginx 规则去重 + 每小时 cron.d 幂等" {
+@test "T7 logrotate 规则: 00- 前缀最先加载接管发行版 nginx 规则 (不让位) + 旧文件迁移 + cron.d 幂等" {
     mkdir -p "$ETC/cron.d"
     unset LOG_CLEAN_JOURNAL_MB
 
-    # 无发行版规则 → 接管 nginx + xray
+    # 发行版 nginx 规则 (daily 无 maxsize) 与旧版 nodehub 规则 (字母序在 nginx 后, 曾让位) 同时存在
+    mkdir -p "$ETC/logrotate.d"
+    printf '/var/log/nginx/*.log {\n daily\n}\n' > "$ETC/logrotate.d/nginx"
+    printf '/var/log/xray/*.log %s/nodeLogs {\n daily\n maxsize 100M\n}\n' "$HOME" > "$LR_LEGACY"
+
     run_fn EnsureLogrotate
     [ "$status" -eq 0 ]
+    # 00-nodehub 仍全量接管 nginx + xray (不再让位 → 每小时 maxsize 对 nginx 生效)
     head -1 "$LR_RULE" | grep -q "^/var/log/nginx/\*.log /var/log/xray/\*.log .*nodeLogs {$"
     grep -q "^    maxsize 100M$" "$LR_RULE"
+    [ ! -f "$LR_LEGACY" ]                     # 旧规则文件迁移清理
     grep -qx "17 \* \* \* \* root .*logrotate .*logrotate.conf >/dev/null 2>&1" "$LR_CRON"
     grep -q "已部署/修复: 规则+调度" "$HOME/nodeLogs"
     [ "$(calls 'apt-get')" -eq 0 ]        # 巡检模式不装包
     [ "$(tg_count)" -eq 0 ]
 
-    # 出现发行版 nginx 规则 → 去掉 nginx 路径 (否则 duplicate 被跳过)
-    printf '/var/log/nginx/*.log {\n daily\n}\n' > "$ETC/logrotate.d/nginx"
-    run_fn EnsureLogrotate
-    head -1 "$LR_RULE" | grep -q "^/var/log/xray/\*.log .*nodeLogs {$"
-    head -1 "$LR_RULE" | grep -v "nginx"
-    [ "$(calls 'logrotate --debug')" -ge 2 ]   # 规则变更时重新校验
-
-    # 再跑一次: 内容一致零变更
+    # 再跑一次: 内容一致零变更 (仅 debug 留痕)
     before=$(grep -c "已部署/修复" "$HOME/nodeLogs")
     run_fn EnsureLogrotate
     [ "$(grep -c "已部署/修复" "$HOME/nodeLogs")" -eq "$before" ]
@@ -255,9 +298,91 @@ tg_count() { [ -f "$TG_LOG" ] && grep -c -- "text=" "$TG_LOG" || echo 0; }
     : > "$TG_LOG"
     run_fn CleanLogs
     [ "$(tg_count)" -eq 1 ]
-    cat "$TG_LOG" | grep -q "· 文件越线 — logrotate 已每小时按 maxsize 100M 轮转仍超限"
-    cat "$TG_LOG" | grep -q "access_log off"
+    cat "$TG_LOG" | grep -q "· 文件越线 — 正常由 EnsureLogrotate"
+    cat "$TG_LOG" | grep -q "access_log off 源头减量"
     cat "$TG_LOG" | grep -q "logrotate 规则/每小时调度缺失或失效, 已自动部署修复"
     [ ! -s "${TEST_TMPDIR}/big.log" ]
     [ -f "$LR_RULE" ] && [ -f "$LR_CRON" ]
+}
+
+# ------------------------------------------- EnsureNginxTuning (源头减量自愈)
+# ---------------------------------------------------------------- T10
+@test "T10 源头减量: proxy.conf 插 access_log off + worker_connections 768→10240 + 补 rlimit + reload" {
+    make_nginx_tree
+    unset NGINX_ACCESS_LOG_OFF NGINX_WORKER_CONNECTIONS
+    run_fn EnsureNginxTuning
+    [ "$status" -eq 0 ]
+    [ "$(grep -c 'access_log off;' "$ETC/nginx/conf.d/proxy.conf")" -eq 2 ]   # 每个 server 块一行
+    grep -q "worker_connections 10240;" "$ETC/nginx/nginx.conf"
+    grep -q "worker_rlimit_nofile 20480;" "$ETC/nginx/nginx.conf"
+    [ -f "$ETC/nginx/conf.d/proxy.conf.nodehub-bak" ]
+    [ -f "$ETC/nginx/nginx.conf.nodehub-bak" ]
+    [ "$(calls 'nginx -t')" -eq 1 ]
+    [ "$(calls 'nginx -s reload')" -eq 1 ]
+    grep -q "\[info\].*nginx 源头减量已应用.*已 reload 生效" "$HOME/nodeLogs"
+    [ "$(tg_count)" -eq 0 ]                                    # info 不推 TG
+    [ "$(cat "$HOME/nodeAgent.nginx.state")" = "ok" ]
+}
+
+# ---------------------------------------------------------------- T11
+@test "T11 源头减量幂等: 已就位时零动作" {
+    make_nginx_tree
+    unset NGINX_ACCESS_LOG_OFF NGINX_WORKER_CONNECTIONS
+    run_fn EnsureNginxTuning
+    run_fn EnsureNginxTuning
+    [ "$(calls 'nginx -t')" -eq 1 ]
+    [ "$(calls 'nginx -s reload')" -eq 1 ]
+    grep -q "\[debug\].*nginx access_log off / worker_connections 已就位" "$HOME/nodeLogs"
+}
+
+# ---------------------------------------------------------------- T12
+@test "T12 nginx -t 失败: 整体回滚 + warn 一次 + 持续静默 + 恢复 info" {
+    make_nginx_tree
+    export NGINX_T_RC=1
+    run_fn EnsureNginxTuning
+    [ "$(grep -c 'access_log off;' "$ETC/nginx/conf.d/proxy.conf")" -eq 0 ]   # 回滚
+    grep -q "worker_connections 768;" "$ETC/nginx/nginx.conf"
+    [ "$(calls 'nginx -s reload')" -eq 0 ]                                    # 校验失败不 reload
+    [ "$(tg_count)" -eq 1 ]
+    grep -q "\[warn\].*nginx 源头减量写入失败" "$HOME/nodeLogs"
+    [ "$(cat "$HOME/nodeAgent.nginx.state")" = "fail" ]
+
+    run_fn EnsureNginxTuning
+    [ "$(tg_count)" -eq 1 ]
+    grep -q "\[debug\].*持续写入失败" "$HOME/nodeLogs"
+
+    unset NGINX_T_RC
+    run_fn EnsureNginxTuning
+    [ "$(tg_count)" -eq 1 ]
+    grep -q "\[info\].*nginx 源头减量已应用" "$HOME/nodeLogs"
+    [ "$(cat "$HOME/nodeAgent.nginx.state")" = "ok" ]
+}
+
+# ---------------------------------------------------------------- T13
+@test "T13 关闭开关 / 无配置文件 / 未装 nginx → 跳过" {
+    make_nginx_tree
+    export NGINX_ACCESS_LOG_OFF=0 NGINX_WORKER_CONNECTIONS=0
+    run_fn EnsureNginxTuning
+    [ "$(calls 'nginx')" -eq 0 ]                               # 无修改不校验不 reload
+    grep -q "worker_connections 768;" "$ETC/nginx/nginx.conf"
+    [ ! -f "$ETC/nginx/conf.d/proxy.conf.nodehub-bak" ]
+
+    # 未装 nginx → 静默跳过 (state ok)
+    rm "${STUB_BIN}/nginx"
+    rm -rf "$ETC/nginx"
+    run_fn EnsureNginxTuning
+    grep -q "\[debug\].*未安装 nginx" "$HOME/nodeLogs"
+    [ "$(cat "$HOME/nodeAgent.nginx.state")" = "ok" ]
+}
+
+# ---------------------------------------------------------------- T14
+@test "T14 worker_connections 已达标: 只补 access_log off, 不动 nginx.conf" {
+    make_nginx_tree
+    sed -i 's/worker_connections 768;/worker_connections 20480;/' "$ETC/nginx/nginx.conf"
+    unset NGINX_ACCESS_LOG_OFF NGINX_WORKER_CONNECTIONS
+    run_fn EnsureNginxTuning
+    grep -q "worker_connections 20480;" "$ETC/nginx/nginx.conf"
+    [ ! -f "$ETC/nginx/nginx.conf.nodehub-bak" ]              # 未动 nginx.conf 无备份
+    [ "$(grep -c 'access_log off;' "$ETC/nginx/conf.d/proxy.conf")" -eq 2 ]
+    [ "$(calls 'nginx -s reload')" -eq 1 ]
 }
